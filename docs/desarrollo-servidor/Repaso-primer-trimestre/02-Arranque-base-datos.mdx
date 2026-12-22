@@ -1,0 +1,457 @@
+---
+id: repaso-arranque-base-datos
+title: 2. Arranque de la aplicación y base de datos
+sidebar_label: 2. Arranque y base de datos
+sidebar_position: 2
+description: Qué ocurre desde que se ejecuta PiratasApplication hasta que la aplicación atiende peticiones. Autoconfiguración de Spring Boot, application.properties, cómo Hibernate crea las tablas a partir de las entidades, la carga de datos con import.sql, la consola de H2 y los perfiles. Incluye un ejercicio guiado para añadir una columna a una entidad.
+---
+
+# 2. Arranque de la aplicación y base de datos
+
+El primer proceso de la aplicación ocurre **antes de que llegue ninguna petición**: arrancar. En unos
+segundos, Spring Boot configura un servidor web, crea una base de datos en memoria, genera las tablas a
+partir de las entidades y carga los datos iniciales. Entender esta secuencia explica por qué la aplicación
+«funciona sola» y dónde mirar cuando no arranca.
+
+## 2.1. La secuencia de arranque
+
+```mermaid
+sequenceDiagram
+    participant U as Tú (Run)
+    participant M as main y SpringApplication
+    participant C as Contexto de Spring
+    participant H as Hibernate
+    participant BD as H2 en memoria
+    participant T as Tomcat
+    U->>M: ejecutar PiratasApplication
+    M->>C: crear el contexto (escaneo + autoconfiguración)
+    C->>BD: crear el DataSource (jdbc:h2:mem:piratas)
+    C->>H: crear el EntityManagerFactory
+    H->>BD: create table (una por cada @Entity)
+    H->>BD: ejecutar import.sql
+    C->>C: crear controladores, servicios y repositorios
+    C->>C: ejecutar @PostConstruct y CommandLineRunner
+    C->>T: arrancar el servidor en el puerto 8080
+    T-->>U: Started PiratasApplication
+```
+
+| Paso | Quién lo hace | Dónde se configura |
+|---|---|---|
+| Buscar los componentes (`@Controller`, `@Service`...) | Spring | Paquete de `PiratasApplication` |
+| Crear el `DataSource` de H2 | Spring Boot (autoconfiguración) | `spring.datasource.url` |
+| Crear las tablas | Hibernate | `spring.jpa.hibernate.ddl-auto` |
+| Cargar los datos iniciales | Hibernate | Archivo `import.sql` |
+| Arrancar el servidor web | Spring Boot | Puerto `8080` por defecto |
+
+## 2.2. `@SpringBootApplication` y los *starters*
+
+```java title="PiratasApplication.java"
+@SpringBootApplication
+public class PiratasApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(PiratasApplication.class, args);
+    }
+}
+```
+
+`@SpringBootApplication` agrupa tres anotaciones:
+
+| Anotación | Qué hace |
+|---|---|
+| `@SpringBootConfiguration` | Marca la clase como fuente de configuración |
+| `@ComponentScan` | Busca clases con `@Controller`, `@Service`, `@Component`... en este paquete y en los inferiores |
+| `@EnableAutoConfiguration` | Configura automáticamente lo que encuentra en el *classpath* |
+
+La **autoconfiguración** es lo que evita escribir configuración a mano: si en el `pom.xml` hay una
+dependencia de H2, Spring Boot crea una base de datos H2; si hay Thymeleaf, configura el motor de plantillas.
+Las dependencias se agrupan en *starters*:
+
+| Dependencia del `pom.xml` | Qué aporta |
+|---|---|
+| `spring-boot-starter-webmvc` | Spring MVC y el servidor Tomcat integrado |
+| `spring-boot-starter-thymeleaf` | El motor de plantillas |
+| `spring-boot-starter-data-jpa` | JPA, Hibernate y Spring Data |
+| `spring-boot-starter-validation` | Bean Validation (`@NotBlank`, `@Size`...) |
+| `h2` y `spring-boot-h2console` | La base de datos en memoria y su consola web |
+| `lombok` | Generación de getters, setters y constructores en tiempo de compilación |
+
+## 2.3. `application.properties`, línea a línea
+
+```properties title="src/main/resources/application.properties"
+spring.application.name=piratas
+
+spring.datasource.url=jdbc:h2:mem:piratas
+spring.h2.console.enabled=true
+spring.jpa.hibernate.ddl-auto=create-drop
+spring.jpa.show-sql=true
+spring.jpa.properties.hibernate.format_sql=true
+```
+
+| Propiedad | Efecto |
+|---|---|
+| `spring.application.name` | Nombre de la aplicación (sale en los registros) |
+| `spring.datasource.url` | Dónde está la base de datos. `jdbc:h2:mem:piratas` es una base de datos **en memoria** llamada `piratas` |
+| `spring.h2.console.enabled` | Activa la consola web de H2 en `/h2-console` |
+| `spring.jpa.hibernate.ddl-auto` | Qué hace Hibernate con las tablas al arrancar (tabla siguiente) |
+| `spring.jpa.show-sql` | Imprime en la consola cada sentencia SQL que ejecuta Hibernate |
+| `spring.jpa.properties.hibernate.format_sql` | Imprime el SQL en varias líneas, para leerlo mejor |
+
+Valores de `ddl-auto`:
+
+| Valor | Qué hace | Cuándo usarlo |
+|---|---|---|
+| `none` | No toca el esquema | Producción, con el esquema gestionado aparte |
+| `validate` | Comprueba que las tablas coinciden con las entidades y falla si no | Producción |
+| `update` | Añade lo que falta, sin borrar nada | Desarrollo con datos que se quieren conservar |
+| `create` | Borra y crea las tablas al arrancar | Desarrollo |
+| `create-drop` | Como `create`, y además borra las tablas al parar | Desarrollo y demostraciones, como esta aplicación |
+
+Como la base de datos es **en memoria** y el valor es `create-drop`, **todo se pierde al parar la aplicación**
+y cada arranque parte de cero con los datos de `import.sql`.
+
+## 2.4. De la entidad a la tabla
+
+Hibernate recorre las clases con `@Entity` y genera una tabla por cada una. Las anotaciones indican cómo:
+
+```java title="entities/Pirata.java (extracto)"
+@Entity
+public class Pirata {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(nullable = false, unique = true, length = 60)
+    private String nombre;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "tripulacion_id", nullable = false)
+    private Tripulacion tripulacion;
+
+    @OneToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "fruta_id", unique = true)
+    private FrutaDelDiablo fruta;
+
+    @Column(nullable = false)
+    private Long recompensa;
+
+    @Column(length = 500)
+    private String descripcion;
+}
+```
+
+Con `show-sql` activado, al arrancar aparece en la consola algo parecido a esto (el orden de las columnas y
+los nombres de las restricciones pueden variar):
+
+```sql
+create table pirata (
+    id bigint generated by default as identity,
+    recompensa bigint not null,
+    fruta_id bigint unique,
+    tripulacion_id bigint not null,
+    descripcion varchar(500),
+    nombre varchar(60) not null unique,
+    primary key (id)
+)
+
+alter table if exists pirata
+    add constraint FK... foreign key (fruta_id) references fruta_del_diablo
+
+alter table if exists pirata
+    add constraint FK... foreign key (tripulacion_id) references tripulacion
+```
+
+| Anotación | Efecto en la tabla |
+|---|---|
+| `@Id` y `@GeneratedValue(IDENTITY)` | Clave primaria que genera la base de datos (`generated by default as identity`) |
+| `@Column(nullable = false)` | `not null` |
+| `@Column(unique = true)` | Restricción `unique` |
+| `@Column(length = 60)` | `varchar(60)` |
+| `@ManyToOne` y `@JoinColumn` | Columna de clave foránea (`tripulacion_id`) y restricción `foreign key` |
+| `@OneToOne` y `@JoinColumn(unique = true)` | Clave foránea que además es única: lo que convierte la relación en uno a uno |
+| `@Enumerated(EnumType.STRING)` | Se guarda el nombre del valor del enum (`'LOGIA'`), no su posición |
+| `@ManyToMany` y `@JoinTable` | Una tabla intermedia (`tripulacion_territorio`) |
+
+Los nombres de las tablas y columnas salen de los de las clases y atributos, pasados a minúsculas con guiones
+bajos: `FrutaDelDiablo` pasa a `fruta_del_diablo`, y `frutaId` pasaría a `fruta_id`.
+
+:::note
+Las anotaciones de validación no son lo mismo que las de JPA
+`@NotBlank` o `@Size` (de Bean Validation) comprueban los datos **en Java**, antes de guardar. `@Column`
+define cómo es la **columna**. Por eso la entidad repite `nullable = false` y `length`: el esquema no debe
+depender de las validaciones.
+:::
+
+## 2.5. Los datos iniciales: `import.sql`
+
+Cuando `ddl-auto` es `create` o `create-drop`, Hibernate ejecuta al arrancar el archivo `import.sql`
+(si existe en `src/main/resources`), **justo después de crear las tablas**.
+
+```sql title="src/main/resources/import.sql (extracto)"
+INSERT INTO tripulacion (nombre, descripcion) VALUES ('Piratas del Sombrero de Paja', 'La tripulación de Monkey D. Luffy, en busca del One Piece.');
+INSERT INTO fruta_del_diablo (nombre, tipo) VALUES ('Awa Awa no Mi', 'PARAMECIA');
+INSERT INTO territorio (nombre, descripcion) VALUES ('Mar del Este', 'El más tranquilo de los cuatro mares, donde empezó la aventura de Luffy.');
+INSERT INTO pirata (nombre, tripulacion_id, fruta_id, recompensa, descripcion) VALUES ('Roronoa Zoro', (SELECT id FROM tripulacion WHERE nombre = 'Piratas del Sombrero de Paja'), NULL, 320000000, 'Espadachín de tres espadas. Tiene un sentido de la orientación pésimo.');
+INSERT INTO tripulacion_territorio (tripulacion_id, territorio_id) VALUES ((SELECT id FROM tripulacion WHERE nombre = 'Marina'), (SELECT id FROM territorio WHERE nombre = 'Mar del Este'));
+```
+
+Tres reglas del archivo:
+
+| Regla | Por qué |
+|---|---|
+| **Una sentencia por línea**, terminada en `;` | Hibernate lee el archivo línea a línea; una sentencia partida en dos líneas da un error de sintaxis |
+| **Primero los datos independientes y luego los que dependen de ellos** | Un pirata necesita que ya existan su tripulación y su fruta (clave foránea) |
+| Las claves foráneas se obtienen con una **subconsulta** (`SELECT id FROM tripulacion WHERE nombre = ...`) | Así el archivo no depende de los números de `id` que genere la base de datos |
+
+El orden del archivo es: tripulaciones, frutas, territorios, piratas y, al final, las filas de la tabla
+intermedia `tripulacion_territorio`.
+
+## 2.6. La consola de H2
+
+Con `spring.h2.console.enabled=true`, la base de datos se puede consultar desde el navegador:
+
+| Campo | Valor |
+|---|---|
+| Dirección | `http://localhost:8080/h2-console` |
+| JDBC URL | `jdbc:h2:mem:piratas` (la misma de `application.properties`) |
+| Usuario | `sa` |
+| Contraseña | *(vacía)* |
+
+```sql
+SELECT nombre, recompensa FROM pirata ORDER BY recompensa DESC;
+```
+
+:::note
+La URL tiene que ser exactamente la misma
+Una base de datos en memoria tiene nombre. Si en la consola escribes otra URL (por ejemplo `jdbc:h2:mem:test`),
+H2 crea **otra base de datos vacía** y no verás ninguna tabla. Es el error más frecuente con la consola.
+:::
+
+## 2.7. Código que se ejecuta al arrancar y perfiles
+
+Spring puede ejecutar código propio cuando la aplicación arranca. `Pruebas` usa `@PostConstruct`, que se
+ejecuta cuando Spring termina de crear ese objeto, ya con la base de datos preparada:
+
+```java title="Pruebas.java"
+@Component
+@AllArgsConstructor
+public class Pruebas {
+    PirataRepository pirataRepository;
+
+    @PostConstruct
+    public void pruebasRepo() {
+        System.out.println("===========PRUEBAS===========");
+
+        // La tripulación se filtra por id: 1 = Piratas del Sombrero de Paja (primera fila de import.sql)
+        pirataRepository
+                .filtrar(null, 1L, null,
+                        PageRequest.of(0, 5, Sort.by("recompensa").ascending()
+                        .and(Sort.by("nombre").descending())))
+                .forEach(System.out::println);
+    }
+}
+```
+
+Otras demostraciones (`PruebasRelaciones`, `PruebasTransacciones`) llevan `@Profile("...")`: solo se crean si
+el perfil está activo (`spring.profiles.active=relaciones`). El perfil `sinosiv` no añade código: carga un
+archivo extra de propiedades, `application-sinosiv.properties`.
+
+## 2.8. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| `Port 8080 was already in use` | Otra instancia de la aplicación sigue en marcha | Detenerla, o usar `server.port=8081` |
+| `import.sql` no carga datos | `ddl-auto` es `update`, `validate` o `none` | Usar `create` o `create-drop` |
+| `Syntax error in SQL statement` al arrancar | Una sentencia de `import.sql` ocupa más de una línea | Dejar cada sentencia en una sola línea |
+| `Referential integrity constraint violation` | Se inserta una fila antes que aquella a la que hace referencia | Reordenar: primero los datos independientes |
+| `Unique index or primary key violation` | Un valor repetido en una columna `unique` (por ejemplo, dos piratas con el mismo nombre) | Corregir el dato |
+| `Column "..." not found` en `import.sql` | El atributo no existe todavía en la entidad | Añadirlo a la entidad y volver a arrancar |
+| La consola de H2 no muestra tablas | URL JDBC distinta de la de `application.properties` | Usar `jdbc:h2:mem:piratas` |
+| La aplicación no arranca por un error en una clase `@PostConstruct` | Una excepción en ese método impide crear el objeto | Corregir el método o comentarlo |
+
+## 2.9. Ejercicio guiado: añadir una columna a una entidad
+
+Vas a añadir un campo nuevo a `Pirata` y comprobar que recorre **todo el proceso de arranque**: entidad,
+tabla, datos iniciales y consola.
+
+### Enunciado
+
+Añade a cada pirata un **apodo** opcional (máximo 40 caracteres), y haz que los cinco piratas que muestra la
+clase `Pruebas` en la consola salgan con su apodo:
+
+| Pirata | Apodo |
+|---|---|
+| `Tony Tony Chopper` | Amante del algodón de azúcar |
+| `Nami` | Gata Ladrona |
+| `Brook` | Rey del Alma |
+| `Franky` | Cyborg |
+| `Nico Robin` | Niña Demonio |
+
+### Resultado esperado
+
+Al arrancar, la consola muestra algo como:
+
+```text
+===========PRUEBAS===========
+Pirata(id=4, nombre=Tony Tony Chopper, apodo=Amante del algodón de azúcar, recompensa=100, descripcion=...)
+Pirata(id=3, nombre=Nami, apodo=Gata Ladrona, recompensa=66000000, descripcion=...)
+...
+```
+
+y en la consola de H2 la consulta `SELECT nombre, apodo FROM pirata WHERE apodo IS NOT NULL` devuelve cinco filas.
+
+### Paso 1. Añadir el atributo a la entidad
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Una columna nueva en la tabla significa un atributo nuevo en la clase `Pirata`. Hibernate generará la columna
+al arrancar, porque `ddl-auto` es `create-drop`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué anotaciones lleva?</summary>
+
+Es opcional (admite `null`), así que no lleva `nullable = false`. Necesita una anotación de JPA que limite
+la longitud de la columna y una de Bean Validation que limite la longitud del texto.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@Size(max = 40, message = "Máximo 40 caracteres")
+@Column(length = 40)
+private String ______;
+```
+
+</details>
+
+### Paso 2. Comprobar que se ha creado la columna
+
+<details>
+<summary>Pista 1 · ¿Dónde lo veo?</summary>
+
+De dos formas: en la consola de IDE, donde Hibernate imprime la sentencia `create table pirata`, y en la
+consola web de H2.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué consulta?</summary>
+
+Abre `http://localhost:8080/h2-console`, conéctate con `jdbc:h2:mem:piratas` y consulta la tabla `pirata`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```sql
+SELECT nombre, apodo FROM pirata;
+```
+
+La columna `apodo` debe aparecer, con todos los valores a `NULL`.
+
+</details>
+
+### Paso 3. Dar valor a los apodos en `import.sql`
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Los piratas ya se insertan en el archivo, sin apodo. En lugar de tocar cien líneas de `INSERT`, basta con
+**modificar después** las filas que interesan.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Dónde y con qué sentencia?</summary>
+
+Al **final** del archivo (las filas tienen que existir antes de modificarlas), con una sentencia `UPDATE`
+por pirata, filtrando por su nombre. Recuerda: una sentencia por línea.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```sql
+UPDATE pirata SET apodo = '______' WHERE nombre = '______';
+```
+
+</details>
+
+### Paso 4. Comprobar el resultado
+
+<details>
+<summary>Pista 1 · ¿Qué debo mirar?</summary>
+
+La clase `Pruebas` imprime cinco piratas al arrancar. Mira la consola justo bajo el título
+`===========PRUEBAS===========`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Por qué sale el apodo sin tocar `Pruebas`?</summary>
+
+`System.out::println` llama a `toString()` de `Pirata`, que Lombok genera con `@Data` incluyendo todos los
+atributos (menos los marcados con `@ToString.Exclude`).
+
+</details>
+
+<details>
+<summary>Pista 3 · Si no sale</summary>
+
+Comprueba que has **reiniciado** la aplicación (los datos viven en memoria y se cargan al arrancar) y que los
+nombres del `WHERE` coinciden exactamente con los del `INSERT`.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="entities/Pirata.java (añadir debajo de nombre)"
+@Size(max = 40, message = "Máximo 40 caracteres")
+@Column(length = 40)
+private String apodo;
+```
+
+```sql title="src/main/resources/import.sql (añadir al final)"
+UPDATE pirata SET apodo = 'Amante del algodón de azúcar' WHERE nombre = 'Tony Tony Chopper';
+UPDATE pirata SET apodo = 'Gata Ladrona' WHERE nombre = 'Nami';
+UPDATE pirata SET apodo = 'Rey del Alma' WHERE nombre = 'Brook';
+UPDATE pirata SET apodo = 'Cyborg' WHERE nombre = 'Franky';
+UPDATE pirata SET apodo = 'Niña Demonio' WHERE nombre = 'Nico Robin';
+```
+
+Comprobación en la consola de H2:
+
+```sql
+SELECT nombre, apodo FROM pirata WHERE apodo IS NOT NULL;
+```
+
+Por qué funciona: al arrancar, Hibernate crea la tabla `pirata` con la columna `apodo varchar(40)` y después
+ejecuta `import.sql` de arriba abajo: primero los `INSERT` (sin apodo) y al final los `UPDATE`.
+
+No hace falta tocar `PirataForm` ni las plantillas: el apodo es opcional y, de momento, solo se rellena desde
+los datos iniciales.
+
+</details>
+
+## 2.10. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| Autoconfiguración | Spring Boot configura lo que encuentra en el *classpath* (H2, JPA, Thymeleaf...) |
+| `@SpringBootApplication` | Escaneo de componentes desde su paquete más autoconfiguración |
+| `ddl-auto=create-drop` | Hibernate crea las tablas al arrancar y las borra al parar |
+| Entidad a tabla | `@Id`, `@Column`, `@ManyToOne`, `@OneToOne`, `@ManyToMany`... definen columnas, claves y tablas |
+| `import.sql` | Se ejecuta tras crear las tablas; una sentencia por línea y primero los datos independientes |
+| Consola de H2 | `/h2-console` con la URL `jdbc:h2:mem:piratas`, usuario `sa` y contraseña vacía |
+| `@PostConstruct` y perfiles | Código que se ejecuta al arrancar, solo con el perfil activo si lleva `@Profile` |

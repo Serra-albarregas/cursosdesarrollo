@@ -1,0 +1,466 @@
+---
+id: repaso-listar-piratas
+title: 3. Listar los piratas
+sidebar_label: 3. Listar los piratas
+sidebar_position: 3
+description: El recorrido completo de una petición GET, desde que el navegador pide /piratas hasta que recibe la página. DispatcherServlet, controlador, Model, resolución de la vista, plantilla Thymeleaf (fragmentos, th:each, th:text, enlaces), recursos estáticos y consulta SQL. Incluye un ejercicio guiado para crear una nueva ruta con el podio de los más buscados.
+---
+
+# 3. Listar los piratas
+
+Es el proceso más básico y el que explica todos los demás: el navegador pide una dirección y recibe una
+página. Entre una cosa y otra pasan muchas cosas. Aquí las seguimos una a una con `GET /piratas`.
+
+## 3.1. El recorrido de una petición
+
+```mermaid
+sequenceDiagram
+    participant N as Navegador
+    participant D as DispatcherServlet
+    participant C as PirataController
+    participant S as PirataService
+    participant R as PirataRepository
+    participant BD as H2
+    participant V as Thymeleaf
+    N->>D: GET /piratas
+    D->>C: listar(...)
+    C->>S: filtrar(...)
+    S->>R: filtrar(...)
+    R->>BD: select ... from pirata
+    BD-->>R: filas
+    R-->>S: Page de Pirata
+    S-->>C: Page de Pirata
+    C-->>D: "piratas/lista" y el Model
+    D->>V: renderizar piratas/lista.html
+    V-->>N: página HTML
+    N->>D: GET /css/piratas.css
+    D-->>N: archivo estático
+```
+
+| Paso | Quién | Qué hace |
+|---|---|---|
+| 1 | Navegador | Envía `GET /piratas` al servidor (Tomcat) |
+| 2 | `DispatcherServlet` | Es la puerta de entrada de Spring MVC: recibe todas las peticiones y decide quién las atiende |
+| 3 | Controlador | El método con `@GetMapping` que coincide con la ruta se ejecuta |
+| 4 | Servicio y repositorio | Obtienen los datos de la base de datos |
+| 5 | Controlador | Guarda los datos en el `Model` y devuelve el **nombre de la vista** |
+| 6 | Thymeleaf | Combina la plantilla con el `Model` y produce el HTML final |
+| 7 | Navegador | Recibe el HTML y pide por separado los recursos que menciona (CSS, tipografías) |
+
+## 3.2. Qué viaja por la red: HTTP
+
+La petición es un texto con tres partes: línea de petición, cabeceras y, a veces, cuerpo. Un `GET` no lleva
+cuerpo:
+
+```text
+GET /piratas HTTP/1.1
+Host: localhost:8080
+Accept: text/html
+```
+
+La respuesta tiene la misma estructura: línea de estado, cabeceras y cuerpo (el HTML):
+
+```text
+HTTP/1.1 200 OK
+Content-Type: text/html;charset=UTF-8
+
+<!DOCTYPE html>
+<html lang="es">
+...
+```
+
+| Elemento | Qué significa |
+|---|---|
+| `GET` | Método: pide un recurso sin modificar nada |
+| `/piratas` | Ruta del recurso |
+| `200 OK` | Código de estado: todo ha ido bien |
+| `Content-Type` | Qué tipo de contenido viaja en el cuerpo, y con qué codificación |
+
+Para verlo, abre las herramientas de desarrollo del navegador (tecla F12), pestaña **Red** (*Network*), y
+recarga la página. Aparecerá una fila por cada recurso: la página (`piratas`) y también `piratas.css`.
+
+## 3.3. El controlador
+
+```java title="controllers/PirataController.java (extracto)"
+@Controller
+@RequestMapping("/piratas")
+@AllArgsConstructor
+public class PirataController {
+
+    private final PirataService pirataService;
+    private final TripulacionService tripulacionService;
+    private final FrutaDelDiabloService frutaService;
+
+    @GetMapping
+    public String listar(/* parámetros: se explican en las páginas 4 y 5 */ Model model) {
+        // ...
+        model.addAttribute("pagina", pagina);
+        model.addAttribute("piratas", pagina.getContent());
+        model.addAttribute("tripulaciones", tripulacionService.listarParaSelect());
+        // ...
+        return "piratas/lista";
+    }
+}
+```
+
+| Elemento | Qué hace |
+|---|---|
+| `@Controller` | Marca la clase como controlador de vistas HTML (distinto de `@RestController`, que devuelve datos) |
+| `@RequestMapping("/piratas")` | Prefijo de ruta para todos los métodos de la clase |
+| `@GetMapping` | Este método atiende `GET /piratas` (prefijo más nada) |
+| `Model` | «Mochila» donde el controlador deja los datos para la vista |
+| `model.addAttribute("piratas", ...)` | Guarda un dato con un nombre; la plantilla lo leerá como `${piratas}` |
+| `return "piratas/lista"` | Nombre de la vista, no una página ya hecha |
+
+### Cómo se encuentra la plantilla
+
+El nombre de la vista se completa con un prefijo y una extensión que pone Spring Boot:
+
+```text
+"piratas/lista"  →  classpath:/templates/  +  piratas/lista  +  .html
+                 =  src/main/resources/templates/piratas/lista.html
+```
+
+:::note
+Devolver una cadena no es devolver texto
+En un `@Controller`, el `String` que se devuelve es el **nombre de una vista**. Si la clase fuera un
+`@RestController`, esa misma cadena se enviaría tal cual como contenido de la respuesta y el navegador
+mostraría el texto `piratas/lista`.
+:::
+
+## 3.4. La plantilla Thymeleaf
+
+Una plantilla es un HTML normal con atributos `th:...` que Thymeleaf sustituye al generar la página.
+
+```html title="templates/piratas/lista.html (extracto)"
+<head th:replace="~{fragments :: head('Carteles')}"></head>
+<body>
+<header th:replace="~{fragments :: cabecera}"></header>
+
+<main class="contenedor">
+    <h1 class="titulo">Se busca</h1>
+
+    <section class="carteles">
+        <a class="cartel" th:each="p : ${piratas}" th:href="@{/piratas/{id}(id=${p.id})}">
+            <span class="cartel-wanted">WANTED</span>
+            <h2 th:text="${p.nombre}">Nombre</h2>
+            <p class="cartel-tripulacion" th:text="${p.tripulacion.nombre}">Tripulación</p>
+            <p class="cartel-fruta" th:if="${p.fruta != null}">
+                <span class="insignia" th:text="${p.fruta.tipo.etiqueta}">Logia</span>
+            </p>
+            <p class="cartel-recompensa"
+               th:text="${#numbers.formatInteger(p.recompensa, 1, 'POINT')} + ' ฿'">0 ฿</p>
+        </a>
+    </section>
+</main>
+```
+
+| Sintaxis | Nombre | Qué hace | Ejemplo |
+|---|---|---|---|
+| `${...}` | Expresión de variable | Lee un dato del `Model` | `${p.nombre}` |
+| `@{...}` | Expresión de enlace | Construye una URL (añade el contexto de la aplicación) | `@{/css/piratas.css}` |
+| `~{...}` | Expresión de fragmento | Apunta a un trozo de otra plantilla | `~{fragments :: cabecera}` |
+| `\|...\|` | Sustitución de literales | Mezcla texto y variables sin usar `+` | `\|${a} de ${b}\|` |
+
+| Atributo | Qué hace |
+|---|---|
+| `th:text` | Sustituye el contenido de la etiqueta por el valor de la expresión |
+| `th:each="p : ${piratas}"` | Repite la etiqueta (y su contenido) una vez por cada elemento de la colección |
+| `th:if` | Muestra la etiqueta solo si la condición es verdadera |
+| `th:href` | Construye el enlace; `@{/piratas/{id}(id=${p.id})}` sustituye `{id}` por el valor |
+| `th:replace` | Sustituye la etiqueta por un fragmento de otra plantilla |
+
+### Las plantillas se pueden abrir sin servidor
+
+El texto de relleno que hay dentro de las etiquetas (`Nombre`, `Tripulación`, `0 ฿`) se ignora al generar la
+página, porque `th:text` lo sustituye. Pero permite abrir el archivo directamente en el navegador y ver una
+maqueta. Es lo que se llama *natural templating*.
+
+### Fragmentos: no repetir la cabecera
+
+Todas las páginas comparten `<head>` y la barra de navegación. En lugar de copiarlas, viven en
+`fragments.html` y cada página las invoca:
+
+```html title="templates/fragments.html (extracto)"
+<head th:fragment="head(titulo)">
+    <meta charset="UTF-8">
+    <title th:text="${titulo} + ' · Grand Line'">Grand Line</title>
+    <link rel="stylesheet" th:href="@{/css/piratas.css}">
+</head>
+
+<header th:fragment="cabecera" class="cabecera">
+    <a class="logo" th:href="@{/piratas}">☠ Grand Line</a>
+    <nav>
+        <a th:href="@{/piratas}">Carteles</a>
+        <a th:href="@{/tripulaciones}">Tripulaciones</a>
+        <a th:href="@{/territorios}">Territorios</a>
+        <a th:href="@{/piratas/nuevo}">Nuevo pirata</a>
+    </nav>
+</header>
+```
+
+`th:fragment="head(titulo)"` define un fragmento **con parámetro**: cada página le pasa su propio título
+(`head('Carteles')`).
+
+## 3.5. Recursos estáticos
+
+Todo lo que está en `src/main/resources/static/` se sirve tal cual, sin controlador:
+
+| Archivo | Dirección |
+|---|---|
+| `static/css/piratas.css` | `http://localhost:8080/css/piratas.css` |
+
+Por eso la plantilla enlaza `th:href="@{/css/piratas.css}"`. Cuando el navegador recibe el HTML, ve la etiqueta
+`link` y hace **otra petición** `GET` para pedir el CSS.
+
+## 3.6. La consulta SQL
+
+Con `show-sql` activado, al cargar `/piratas` aparecen dos sentencias en la consola: una para traer los
+piratas de la página y otra para contar el total (la paginación se explica en la página 5). La primera es
+parecida a esta:
+
+```sql
+select p1_0.id, p1_0.descripcion, f1_0.id, f1_0.nombre, f1_0.tipo,
+       p1_0.nombre, p1_0.recompensa, t1_0.id, t1_0.descripcion, t1_0.nombre
+from pirata p1_0
+left join tripulacion t1_0 on t1_0.id = p1_0.tripulacion_id
+left join fruta_del_diablo f1_0 on f1_0.id = p1_0.fruta_id
+order by p1_0.recompensa desc, p1_0.id
+offset ? rows fetch first ? rows only
+```
+
+Trae **en una sola consulta** el pirata, su tripulación y su fruta, gracias al `@EntityGraph` del repositorio.
+Si no estuviera, la plantilla lanzaría una consulta más por cada pirata al leer `p.tripulacion.nombre`
+(el llamado problema N+1, que se estudió con las relaciones).
+
+## 3.7. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| La página se ve con el texto de relleno (`Nombre`, `0 ฿`) | Se abrió el HTML sin pasar por la aplicación, o falta el prefijo `th:` | Pedir la ruta al servidor y comprobar que el atributo es `th:text` |
+| `Error resolving template [piratas/listado]` | El nombre de la vista no coincide con ningún archivo de `templates` | Corregir el nombre o el archivo |
+| Se muestra el texto `piratas/lista` en la página | El controlador es un `@RestController` | Usar `@Controller` |
+| La tabla o la lista aparece vacía | El nombre del atributo en el `Model` no coincide con el de la plantilla (`piratas` y `pirata`) | Usar el mismo nombre en `addAttribute` y en `${...}` |
+| `Whitelabel Error Page` con 404 | La ruta no existe | Comparar con la tabla de rutas (página 1) |
+| El CSS no se aplica | Ruta del CSS mal escrita, o el enlace no usa `@{...}` | Comprobar en la pestaña Red que `piratas.css` devuelve 200 |
+| Un cambio en la plantilla no se ve | La plantilla está en caché hasta que se vuelve a compilar | Reiniciar la aplicación |
+
+## 3.8. Ejercicio guiado: el podio de los más buscados
+
+Vas a añadir **una ruta nueva** que recorre el mismo proceso que acabas de estudiar: petición, controlador,
+servicio, repositorio y plantilla.
+
+### Enunciado
+
+Crea la página `GET /piratas/podio`, que muestre los **tres piratas con más recompensa**, cada uno con su
+posición (1, 2, 3) y reutilizando el aspecto de los carteles. Añade un enlace «Podio» a la barra de navegación.
+
+### Resultado esperado
+
+Una página con tres carteles ordenados de mayor a menor recompensa, cada uno precedido de un número de
+posición.
+
+### Paso 1. La consulta en el repositorio
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Una **consulta derivada**: Spring Data genera la consulta a partir del nombre del método. Existe una palabra
+clave para quedarse con los primeros resultados.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué nombre le doy?</summary>
+
+El patrón es `findTop` + número + `By` + `OrderBy` + atributo + sentido. La plantilla leerá `p.tripulacion.nombre`,
+así que conviene traer la tripulación y la fruta en la misma consulta con `@EntityGraph`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@EntityGraph(attributePaths = { "tripulacion", "fruta" })
+List<Pirata> findTop__By__________Desc();
+```
+
+</details>
+
+### Paso 2. El método del servicio
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+El controlador no llama a repositorios: pasa siempre por el servicio.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Dónde y cómo?</summary>
+
+En `PirataService` (que ya es `readOnly` a nivel de clase), un método público sin anotación que devuelva
+la lista del repositorio.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+public List<Pirata> podio() {
+    return repo.______();
+}
+```
+
+</details>
+
+### Paso 3. El método del controlador
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Un nuevo método con `@GetMapping`. La ruta completa será el prefijo de la clase (`/piratas`) más la del método.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Y no choca con `/piratas/{id}`?</summary>
+
+No: cuando una ruta fija (`/podio`) y una ruta con variable (`/{id}`) pueden coincidir, Spring elige la más
+específica. Es lo mismo que ocurre con `/piratas/nuevo`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@GetMapping("/______")
+public String podio(Model model) {
+    model.addAttribute("piratas", pirataService.______());
+    return "piratas/______";
+}
+```
+
+</details>
+
+### Paso 4. La plantilla
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Copiar la estructura de `lista.html` pero quedándote solo con la cabecera, el título y los carteles.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo muestro la posición?</summary>
+
+`th:each` admite una segunda variable, de **estado**, que sabe en qué vuelta del bucle está:
+`th:each="p, estado : ${piratas}"`. Tiene propiedades como `estado.count` (empieza en 1) y `estado.index`
+(empieza en 0).
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```html
+<a class="cartel" th:each="p, estado : ${piratas}" th:href="@{/piratas/{id}(id=${p.id})}">
+    <span class="cartel-wanted" th:text="'#' + ${estado.______}">#1</span>
+    ...
+</a>
+```
+
+</details>
+
+### Paso 5. El enlace en la navegación
+
+<details>
+<summary>Pista 1 · ¿Dónde está la barra de navegación?</summary>
+
+En un único sitio: el fragmento `cabecera` de `fragments.html`. Un cambio ahí se ve en todas las páginas.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué enlace añado?</summary>
+
+Uno más, con la misma forma que los existentes, que apunte a `/piratas/podio`.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="repositories/PirataRepository.java (añadir)"
+@EntityGraph(attributePaths = { "tripulacion", "fruta" })
+List<Pirata> findTop3ByOrderByRecompensaDesc();
+```
+
+```java title="services/PirataService.java (añadir)"
+public List<Pirata> podio() {
+    return repo.findTop3ByOrderByRecompensaDesc();
+}
+```
+
+```java title="controllers/PirataController.java (añadir)"
+@GetMapping("/podio")
+public String podio(Model model) {
+    model.addAttribute("piratas", pirataService.podio());
+    return "piratas/podio";
+}
+```
+
+```html title="templates/piratas/podio.html"
+<!DOCTYPE html>
+<html lang="es" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{fragments :: head('Podio')}"></head>
+<body>
+<header th:replace="~{fragments :: cabecera}"></header>
+
+<main class="contenedor">
+    <h1 class="titulo">Los más buscados</h1>
+
+    <section class="carteles">
+        <a class="cartel" th:each="p, estado : ${piratas}" th:href="@{/piratas/{id}(id=${p.id})}">
+            <span class="cartel-wanted" th:text="'#' + ${estado.count}">#1</span>
+            <h2 th:text="${p.nombre}">Nombre</h2>
+            <p class="cartel-tripulacion" th:text="${p.tripulacion.nombre}">Tripulación</p>
+            <p class="cartel-recompensa"
+               th:text="${#numbers.formatInteger(p.recompensa, 1, 'POINT')} + ' ฿'">0 ฿</p>
+        </a>
+    </section>
+</main>
+</body>
+</html>
+```
+
+```html title="templates/fragments.html (dentro de nav)"
+<a th:href="@{/piratas/podio}">Podio</a>
+```
+
+Importa `java.util.List` en `PirataService` (hasta ahora no lo usaba).
+
+Cómo comprobarlo: abre `http://localhost:8080/piratas/podio`. Deben salir tres carteles, el primero con la
+recompensa más alta. En la consola aparece **una sola** consulta con `limit`/`fetch first 3 rows only`, porque
+el `@EntityGraph` ya trae la tripulación y la fruta.
+
+</details>
+
+## 3.9. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| `DispatcherServlet` | Recibe todas las peticiones y las reparte a los controladores |
+| `@Controller` y `@GetMapping` | Un método atiende una combinación de método HTTP y ruta |
+| `Model` | Transporta los datos del controlador a la vista |
+| Nombre de la vista | El `String` devuelto se resuelve como `templates/<nombre>.html` |
+| Thymeleaf | `${}` lee datos, `@{}` construye enlaces, `th:each` repite, `th:if` condiciona, `th:replace` reutiliza |
+| Fragmentos | Cabecera y navegación se definen una vez y se invocan desde cada página |
+| Recursos estáticos | `static/` se sirve sin controlador; el navegador los pide aparte |
+| HTTP | Petición (método, ruta, cabeceras) y respuesta (código de estado, cabeceras, cuerpo) |

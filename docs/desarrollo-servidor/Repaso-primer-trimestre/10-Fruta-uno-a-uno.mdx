@@ -1,0 +1,406 @@
+---
+id: repaso-fruta-uno-a-uno
+title: 10. Fruta del Diablo, la relación uno a uno
+sidebar_label: 10. Uno a uno
+sidebar_position: 10
+description: El proceso de asignar una fruta del diablo a un pirata. La relación uno a uno con @OneToOne y la restricción unique, por qué no lleva cascade, enumerados con @Enumerated, frutas libres con una subconsulta NOT EXISTS, los límites del uno a uno y cómo mostrarlo en las plantillas. Incluye un ejercicio guiado para liberar la fruta de un pirata.
+---
+
+# 10. Fruta del Diablo: la relación uno a uno
+
+En este mundo, cada pirata puede haber comido **como mucho una** fruta del diablo, y cada fruta solo puede
+tenerla **un** pirata a la vez. Es una relación **uno a uno**: la menos frecuente de las tres, y la que más
+detalles tiene que cuidar.
+
+## 10.1. El modelo
+
+```mermaid
+erDiagram
+    FRUTA_DEL_DIABLO |o--o| PIRATA : "la come"
+    FRUTA_DEL_DIABLO {
+        bigint id PK
+        varchar nombre UK
+        varchar tipo
+    }
+    PIRATA {
+        bigint id PK
+        bigint fruta_id FK
+    }
+```
+
+| Pregunta | Respuesta |
+|---|---|
+| ¿Un pirata puede tener fruta? | Sí, o ninguna (la columna `fruta_id` admite `null`) |
+| ¿Puede tener dos? | No: es una sola columna |
+| ¿Puede una fruta tener dos dueños? | No: la columna es **única** |
+| ¿Puede haber frutas sin dueño? | Sí: son las frutas «libres» |
+
+## 10.2. El mapeo: `@OneToOne` y `unique`
+
+```java title="entities/Pirata.java (extracto)"
+@OneToOne(fetch = FetchType.LAZY)
+@JoinColumn(name = "fruta_id", unique = true)
+@ToString.Exclude
+private FrutaDelDiablo fruta;
+```
+
+| Elemento | Qué hace |
+|---|---|
+| `@OneToOne` | Cada pirata se relaciona con como mucho una fruta |
+| `@JoinColumn(name = "fruta_id")` | La clave foránea está en la tabla `pirata`: `Pirata` es el **lado propietario** |
+| `unique = true` | Impide que dos piratas tengan la **misma** fruta. Es lo que convierte la relación en uno a uno |
+| `fetch = LAZY` | La fruta solo se carga cuando se usa |
+
+:::note
+Sin unique no es un uno a uno
+Una clave foránea normal permite que muchas filas apunten a la misma. Si se olvida `unique = true`, JPA no se
+queja: la relación funciona como un «muchos a uno» y dos piratas podrían compartir fruta. La restricción en la
+base de datos es la que garantiza la regla.
+:::
+
+La relación es **unidireccional**: `Pirata` conoce su fruta, pero `FrutaDelDiablo` no tiene ningún atributo que
+apunte al pirata.
+
+```java title="entities/FrutaDelDiablo.java"
+@Entity
+@Data
+@NoArgsConstructor
+@EqualsAndHashCode(onlyExplicitlyIncluded = true)
+public class FrutaDelDiablo {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @EqualsAndHashCode.Include
+    @Column(nullable = false, unique = true, length = 80)
+    private String nombre;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 20)
+    private TipoFruta tipo;
+}
+```
+
+:::note
+Por qué no hay lado inverso
+Se podría añadir `@OneToOne(mappedBy = "fruta")` en `FrutaDelDiablo` para ir de la fruta a su dueño. Pero el
+lado inverso de un uno a uno **no puede cargarse de forma perezosa**: Hibernate necesita consultar siempre si
+existe el dueño para saber si el atributo vale `null`. Es preferible no declararlo y preguntar al repositorio
+cuando haga falta.
+:::
+
+## 10.3. El enumerado `TipoFruta`
+
+```java title="entities/TipoFruta.java"
+public enum TipoFruta {
+
+    PARAMECIA("Paramecia"),
+    ZOAN("Zoan"),
+    ZOAN_ANCESTRAL("Zoan ancestral"),
+    ZOAN_MITICA("Zoan mítica"),
+    LOGIA("Logia");
+
+    private final String etiqueta;
+
+    TipoFruta(String etiqueta) {
+        this.etiqueta = etiqueta;
+    }
+
+    public String getEtiqueta() {
+        return etiqueta;
+    }
+}
+```
+
+| Elemento | Explicación |
+|---|---|
+| Un `enum` | Un conjunto cerrado de valores: una fruta no puede tener un tipo inventado |
+| `@Enumerated(EnumType.STRING)` | Guarda en la base de datos el **nombre** del valor (`'LOGIA'`) |
+| `EnumType.ORDINAL` (el valor por defecto) | Guardaría la **posición** (0, 1, 2...): si alguien reordena el enumerado, todos los datos pasan a significar otra cosa. Por eso se usa `STRING` |
+| `etiqueta` | Texto para mostrar al usuario: `${fruta.tipo.etiqueta}` en la plantilla |
+
+En `import.sql` el valor se escribe como texto:
+
+```sql
+INSERT INTO fruta_del_diablo (nombre, tipo) VALUES ('Mera Mera no Mi', 'LOGIA');
+```
+
+## 10.4. ¿Por qué no hay `cascade`?
+
+`cascade` hace que guardar o borrar una entidad se **propague** a las relacionadas. Solo tiene sentido cuando la
+entidad hija **no existe por sí sola**.
+
+| Pregunta | Un carné de biblioteca | Una fruta del diablo |
+|---|---|---|
+| ¿Existe sin su dueño? | No: nace y muere con el alumno | **Sí**: si su dueño muere, reaparece y pasa a otro |
+| ¿Se crea a la vez que el dueño? | Sí | No: las frutas existen antes de que nadie las coma |
+| ¿Se puede reutilizar? | No | Sí (la Mera Mera pasó de Ace a Sabo) |
+| ¿`cascade` y `orphanRemoval`? | Sí, tienen sentido | **No**: borrar al pirata no debe borrar la fruta |
+
+Consecuencias en la aplicación:
+
+- Las frutas se crean aparte (en `import.sql`) y el pirata solo **hace referencia** a una que ya existe.
+- Al guardar un pirata con una fruta, Hibernate solo escribe `fruta_id`. La fruta tiene que estar guardada antes.
+- Si se borra un pirata, su fruta **sigue existiendo y queda libre**.
+
+## 10.5. Las frutas libres
+
+Para asignar una fruta a un pirata nuevo, el formulario ofrece solo las frutas que **nadie** tiene:
+
+```java title="repositories/FrutaDelDiabloRepository.java"
+@Query("""
+        SELECT f FROM FrutaDelDiablo f
+        WHERE NOT EXISTS (SELECT p.id FROM Pirata p WHERE p.fruta = f)
+        ORDER BY f.nombre
+        """)
+List<FrutaDelDiablo> buscarLibres();
+```
+
+Es una **subconsulta correlacionada**: para cada fruta `f`, la subconsulta busca si hay algún pirata `p` cuya
+`fruta` sea esa. `NOT EXISTS` deja pasar las frutas para las que no existe ninguno.
+
+```sql
+select f1_0.id, f1_0.nombre, f1_0.tipo
+from fruta_del_diablo f1_0
+where not exists (select p1_0.id from pirata p1_0 where p1_0.fruta_id = f1_0.id)
+order by f1_0.nombre
+```
+
+En los datos iniciales hay 64 frutas y 60 de ellas tienen dueño: quedan **cuatro libres** (Ope Ope, Jiki Jiki,
+Mero Mero y Yuki Yuki). El servidor refuerza la regla al guardar, como se vio en la página 8.
+
+Otras consultas que usan la relación:
+
+```java title="repositories/PirataRepository.java (extracto)"
+boolean existsByFruta(FrutaDelDiablo fruta);
+boolean existsByFrutaId(Long frutaId);
+List<Pirata> findByFrutaTipo(TipoFruta tipo);       // atraviesa la relación: p.fruta.tipo
+
+@Query("select p from Pirata p join p.fruta f where f.tipo = :tipo order by p.recompensa desc")
+List<Pirata> buscarPorTipoDeFruta(@Param("tipo") TipoFruta tipo);
+```
+
+## 10.6. Los límites del uno a uno
+
+Los datos de la aplicación contienen dos casos que ponen a prueba la regla:
+
+| Caso | Qué pasa | Cómo se resolvió |
+|---|---|---|
+| La Mera Mera no Mi la tuvieron Ace y Sabo | Dos piratas, una fruta: viola `unique` | Solo la tiene Sabo (el dueño **actual**); Ace queda sin fruta |
+| Barbanegra tiene dos frutas | Un pirata, dos frutas: no cabe en una sola columna | Solo se le asigna la Yami Yami no Mi |
+
+El segundo caso es una señal de que el modelo se queda corto: si un pirata pudiera tener **varias** frutas, la
+relación ya no sería uno a uno, sino **uno a muchos** (como tripulación y piratas, pero entre pirata y fruta), con
+la clave foránea en la tabla `fruta_del_diablo`. Elegir bien el tipo de relación es una decisión de modelado, no
+de programación.
+
+## 10.7. En las plantillas
+
+```html title="templates/piratas/lista.html (extracto)"
+<p class="cartel-fruta" th:if="${p.fruta != null}">
+    <span class="insignia" th:text="${p.fruta.tipo.etiqueta}">Logia</span>
+</p>
+```
+
+```html title="templates/piratas/detalle.html (extracto)"
+<dd th:if="${pirata.fruta != null}"
+    th:text="|${pirata.fruta.nombre} (${pirata.fruta.tipo.etiqueta})|">Gomu Gomu no Mi (Paramecia)</dd>
+<dd th:if="${pirata.fruta == null}">Ninguna</dd>
+```
+
+Como la relación es opcional, **siempre** se comprueba `!= null` antes de navegar por ella. Y como es `LAZY`, la
+fruta se trae en la misma consulta con `@EntityGraph` (lista) o con `left join fetch` (ficha): de lo contrario,
+se lanzaría una consulta extra por cada pirata.
+
+## 10.8. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| `Unique index or primary key violation ... FRUTA_ID` | Dos piratas con la misma fruta | Comprobar con `existsByFrutaId` antes de guardar y ofrecer solo frutas libres |
+| Dos piratas comparten fruta sin ningún error | Falta `unique = true` en el `@JoinColumn` | Añadirlo (y recrear las tablas) |
+| `object references an unsaved transient instance` | Se asigna una fruta que no está guardada | Guardar o cargar la fruta antes de asignarla |
+| `No enum constant ...TipoFruta.XXX` | El texto de la base de datos no coincide con un valor del enumerado | Escribir el nombre exacto en `import.sql` |
+| Los datos de tipo cambian de significado al reordenar el `enum` | Se usó `EnumType.ORDINAL` | Usar `EnumType.STRING` |
+| `NullPointerException` o error de Thymeleaf en la ficha | Se lee `pirata.fruta.nombre` sin comprobar `null` | `th:if="${pirata.fruta != null}"` |
+| Una consulta por cada pirata al mostrar la fruta | Falta cargarla con `@EntityGraph` o `join fetch` | Pedirla en la misma consulta |
+
+## 10.9. Ejercicio guiado: liberar la fruta de un pirata
+
+### Enunciado
+
+En la ficha de un pirata **con fruta**, añade un botón «Liberar fruta». Al pulsarlo, el pirata pierde su fruta y
+esta queda libre. Debe redirigir a la ficha con un mensaje («La (nombre de la fruta) ha quedado libre»). Si el
+pirata no tiene fruta, el mensaje debe ser «Ese pirata no tiene fruta del diablo». El botón no se muestra en
+piratas sin fruta.
+
+### Resultado esperado
+
+Tras liberar la fruta de Sabo, su ficha muestra «Ninguna» y el desplegable de `/piratas/nuevo` incluye ahora la
+Mera Mera no Mi.
+
+### Paso 1. El método del servicio
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Una operación que **modifica** datos, así que necesita transacción. No hace falta `save`: basta con cambiar el
+atributo de una entidad cargada dentro de la transacción (detección automática de cambios).
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué debe devolver?</summary>
+
+El controlador necesita el nombre de la fruta para el mensaje, o saber que no había ninguna. Devuelve un
+`String`: el nombre de la fruta liberada, o `null` si el pirata no tenía.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@Transactional
+public String liberarFruta(Long id) {
+    Pirata pirata = repo.findById(id)
+            .orElseThrow(() -> new RecursoNoEncontradoException("No existe el pirata " + id));
+    if (pirata.getFruta() == null) {
+        return null;
+    }
+    String nombre = pirata.getFruta().getNombre();
+    pirata.setFruta(______);
+    return nombre;
+}
+```
+
+</details>
+
+### Paso 2. La ruta del controlador
+
+<details>
+<summary>Pista 1 · ¿Qué método HTTP?</summary>
+
+Es una operación que cambia datos: `POST`. Los formularios HTML solo conocen `GET` y `POST`, así que no se usa
+`DELETE` ni `PUT`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué hace el método?</summary>
+
+Llama al servicio, prepara un mensaje *flash* según el resultado y redirige a la ficha (POST-Redirect-GET).
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@PostMapping("/{id}/liberar-fruta")
+public String liberarFruta(@PathVariable Long id, RedirectAttributes flash) {
+    String fruta = pirataService.liberarFruta(id);
+    // mensaje según fruta == null o no
+    return "redirect:/piratas/" + id;
+}
+```
+
+</details>
+
+### Paso 3. El botón y el mensaje en la ficha
+
+<details>
+<summary>Pista 1 · ¿Cómo se manda un `POST` desde una página?</summary>
+
+Con un `<form method="post">` que contenga un botón de tipo `submit`. Un enlace `<a>` solo hace `GET`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cuándo se muestra?</summary>
+
+Solo si el pirata tiene fruta: `th:if="${pirata.fruta != null}"` en el formulario. El mensaje *flash* se pinta
+con `th:if="${mensaje}"`, como en la lista.
+
+</details>
+
+### Paso 4. Comprobar el efecto
+
+<details>
+<summary>Pista 1 · ¿Cómo sé que la fruta está libre?</summary>
+
+Abre `/piratas/nuevo`: el desplegable de frutas solo muestra las libres, así que debe aparecer la que acabas de
+liberar.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Y en la consola?</summary>
+
+Observa que no hay ningún `save`, pero sí un `update pirata set ... fruta_id=null ...`. Lo genera Hibernate al
+terminar la transacción.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="services/PirataService.java (añadir)"
+@Transactional
+public String liberarFruta(Long id) {
+    Pirata pirata = repo.findById(id)
+            .orElseThrow(() -> new RecursoNoEncontradoException("No existe el pirata " + id));
+    if (pirata.getFruta() == null) {
+        return null;
+    }
+    String nombre = pirata.getFruta().getNombre();
+    pirata.setFruta(null);       // sin save: la detección de cambios genera el UPDATE
+    return nombre;
+}
+```
+
+```java title="controllers/PirataController.java (añadir)"
+@PostMapping("/{id}/liberar-fruta")
+public String liberarFruta(@PathVariable Long id, RedirectAttributes flash) {
+    String fruta = pirataService.liberarFruta(id);
+    if (fruta == null) {
+        flash.addFlashAttribute("mensaje", "Ese pirata no tiene fruta del diablo");
+    } else {
+        flash.addFlashAttribute("mensaje", "La " + fruta + " ha quedado libre");
+    }
+    return "redirect:/piratas/" + id;
+}
+```
+
+```html title="templates/piratas/detalle.html (añadir)"
+<!-- encima del article, si no lo tienes ya -->
+<p class="aviso" th:if="${mensaje}" th:text="${mensaje}"></p>
+
+<!-- junto al botón de volver -->
+<form class="centrado" method="post" th:if="${pirata.fruta != null}"
+      th:action="@{/piratas/{id}/liberar-fruta(id=${pirata.id})}">
+    <button class="boton boton-sec" type="submit">Liberar fruta</button>
+</form>
+```
+
+Por qué funciona: `findById` carga el pirata dentro de la transacción y, por tanto, queda gestionado.
+`pirata.getFruta()` carga la fruta (es `LAZY`) en ese momento. Al poner `setFruta(null)`, Hibernate detecta el
+cambio al terminar el método y lanza `update pirata set fruta_id = null`. La fruta no se borra: no hay `cascade`,
+así que sigue existiendo y la consulta `buscarLibres` la incluye de nuevo.
+
+</details>
+
+## 10.10. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| `@OneToOne` | Cada pirata tiene como mucho una fruta; el lado propietario tiene la clave foránea |
+| `@JoinColumn(unique = true)` | Es lo que hace que una fruta tenga un solo dueño |
+| Unidireccional | Solo `Pirata` apunta a la fruta; el lado inverso no puede ser `LAZY` |
+| Sin `cascade` | La fruta existe por sí sola: borrar al pirata no la borra y queda libre |
+| `@Enumerated(STRING)` | Guarda el nombre del valor del enumerado, no su posición |
+| Frutas libres | `NOT EXISTS` con una subconsulta correlacionada |
+| Límites | Dos dueños o dos frutas indican que el tipo de relación elegido no es el adecuado |
+| Plantillas | La relación es opcional: siempre `th:if="... != null"` antes de navegar |

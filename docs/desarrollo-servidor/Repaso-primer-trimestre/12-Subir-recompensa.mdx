@@ -1,0 +1,373 @@
+---
+id: repaso-subir-recompensa
+title: 12. Subir la recompensa de una tripulación
+sidebar_label: 12. Subir la recompensa
+sidebar_position: 12
+description: El proceso de modificar muchos datos a la vez desde un formulario. POST con @RequestParam, validación manual de un parámetro, capa de servicio con @Transactional, consultas @Modifying con UPDATE y DELETE masivos, clearAutomatically y flushAutomatically, comparación con la detección de cambios y por qué sin transacción falla. Incluye un ejercicio guiado para expulsar piratas con una consulta de borrado.
+---
+
+# 12. Subir la recompensa de una tripulación
+
+Hasta ahora, los procesos o **consultaban** datos o **creaban** una fila. Este modifica **muchas filas a la vez**:
+la ficha de una tripulación tiene un formulario que suma una cantidad a la recompensa de todos sus piratas. Es el
+primer proceso que necesita de verdad una **transacción**, y por eso es el mejor sitio para repasar cómo se
+organiza el trabajo entre controlador, servicio y repositorio.
+
+## 12.1. El recorrido
+
+```mermaid
+sequenceDiagram
+    participant N as Navegador
+    participant C as TripulacionController
+    participant S as TripulacionService
+    participant R as PirataRepository
+    participant BD as H2
+    N->>C: POST /tripulaciones/1/recompensa (incremento=1000)
+    C->>C: comprobar que el incremento es positivo
+    C->>S: subirRecompensa(1, 1000)
+    Note over S: @Transactional: BEGIN
+    S->>R: subirRecompensaTripulacion(tripulacion, 1000)
+    R->>BD: update pirata set recompensa = recompensa + ?
+    BD-->>R: 9 filas modificadas
+    Note over S: COMMIT
+    S-->>C: 9
+    C-->>N: 302 y Location /tripulaciones/1
+    N->>C: GET /tripulaciones/1
+    C-->>N: 200 y la ficha con el mensaje
+```
+
+## 12.2. El formulario
+
+```html title="templates/tripulaciones/detalle.html (extracto)"
+<form class="form-linea" method="post" th:action="@{/tripulaciones/{id}/recompensa(id=${tripulacion.id})}">
+    <input type="number" name="incremento" min="1" step="1000" value="1000" required>
+    <button class="boton" type="submit">Subir</button>
+</form>
+```
+
+Es un formulario muy simple: un solo campo. Por eso no hay clase de formulario (DTO), ni `th:object`, ni
+`BindingResult`: el controlador recibe el valor directamente con `@RequestParam`.
+
+| Atributo | Para qué sirve |
+|---|---|
+| `method="post"` | Modifica datos, así que no es un `GET` |
+| `th:action="@{/tripulaciones/{id}/recompensa(id=...)}"` | La ruta lleva el identificador de la tripulación |
+| `name="incremento"` | Es el nombre del parámetro que recogerá el controlador |
+| `min="1"`, `required` | Ayudas del navegador. **No son seguridad**: quien envíe la petición a mano las salta |
+
+## 12.3. El controlador: validar a mano
+
+```java title="controllers/TripulacionController.java"
+@PostMapping("/{id}/recompensa")
+public String subirRecompensa(@PathVariable Long id,
+        @RequestParam Long incremento,
+        RedirectAttributes flash) {
+    if (incremento == null || incremento <= 0) {
+        flash.addFlashAttribute("error", "El incremento debe ser mayor que cero");
+    } else {
+        int filas = service.subirRecompensa(id, incremento);
+        flash.addFlashAttribute("mensaje", "Recompensa subida a " + filas + " pirata(s)");
+    }
+    return "redirect:/tripulaciones/" + id;
+}
+```
+
+| Elemento | Qué hace |
+|---|---|
+| `@PathVariable Long id` | La tripulación, que viene en la ruta |
+| `@RequestParam Long incremento` | El valor del campo del formulario (obligatorio: sin él, un 400) |
+| La comprobación `incremento <= 0` | El servidor **no se fía del navegador**: valida él mismo |
+| `flash` con clave `error` o `mensaje` | Lleva el resultado a la petición siguiente, que lo pinta con un aviso (página 7) |
+| `redirect:` | POST-Redirect-GET: recargar la página no vuelve a subir la recompensa |
+
+Cuando un formulario tiene un solo campo, validar a mano es razonable. Con varios campos o varias reglas, lo
+adecuado es una clase de formulario con anotaciones y `BindingResult` (páginas 7 y 8).
+
+## 12.4. El servicio abre la transacción
+
+```java title="services/TripulacionService.java"
+@Service
+@AllArgsConstructor
+@Transactional(readOnly = true)
+public class TripulacionService {
+
+    // ...
+
+    @Transactional
+    public int subirRecompensa(Long tripulacionId, Long incremento) {
+        Tripulacion tripulacion = buscar(tripulacionId);
+        return pirataRepo.subirRecompensaTripulacion(tripulacion, incremento);
+    }
+}
+```
+
+| Elemento | Qué hace |
+|---|---|
+| `@Transactional(readOnly = true)` en la clase | Por defecto, los métodos son de **solo lectura**: más eficientes y sin escrituras accidentales |
+| `@Transactional` en el método | Esta operación **escribe**: tiene prioridad sobre la anotación de la clase y abre una transacción de lectura y escritura |
+| `buscar(...)` | Comprueba que la tripulación existe (`RecursoNoEncontradoException` si no) |
+| El valor devuelto | El número de filas modificadas, que el controlador usa para el mensaje |
+
+## 12.5. La consulta de modificación: `@Modifying`
+
+```java title="repositories/PirataRepository.java"
+@Modifying(clearAutomatically = true, flushAutomatically = true)
+@Query("UPDATE Pirata p SET p.recompensa = p.recompensa + :incremento WHERE p.tripulacion = :tripulacion")
+int subirRecompensaTripulacion(@Param("tripulacion") Tripulacion tripulacion,
+        @Param("incremento") Long incremento);
+```
+
+La consulta se convierte en **una sola sentencia SQL** para todos los piratas de la tripulación:
+
+```sql
+update pirata set recompensa = recompensa + ? where tripulacion_id = ?
+```
+
+| Elemento | Qué hace |
+|---|---|
+| `UPDATE` en lugar de `SELECT` | Es una consulta de modificación, no de lectura |
+| `@Modifying` | **Obligatoria** en una `@Query` que no es un `SELECT`; sin ella, Spring Data intenta leer resultados |
+| `int` como valor devuelto | Número de filas afectadas |
+| `p.tripulacion = :tripulacion` | Compara con la **entidad** (la clave foránea), sin recorrer la relación dentro del `UPDATE` |
+| `flushAutomatically = true` | **Antes** de ejecutar, Hibernate vuelca los cambios pendientes para que el `UPDATE` los vea |
+| `clearAutomatically = true` | **Después** de ejecutar, Hibernate vacía el contexto de persistencia, para que las entidades que tenía cargadas (con la recompensa antigua) no se sigan usando |
+
+### Consulta masiva o detección de cambios
+
+Hay otra forma de subir la recompensa: cargar los piratas y modificarlos uno a uno dentro de la transacción.
+
+```java
+for (Pirata p : pirataRepo.findByTripulacionId(id)) {
+    p.setRecompensa(p.getRecompensa() + incremento);     // sin save: detección de cambios
+}
+```
+
+| | `@Modifying` `UPDATE` | Cargar y modificar cada entidad |
+|---|---|---|
+| Sentencias SQL | **1** | 1 `select` + **N** `update` (uno por pirata) |
+| Memoria | No carga ninguna entidad | Carga todas |
+| Rendimiento con muchos datos | Excelente | Lento |
+| Reglas en Java (validaciones, métodos) | **No se ejecutan**: la base de datos hace el cambio directamente | Sí se ejecutan |
+| Entidades ya cargadas | Quedan desactualizadas (por eso `clearAutomatically`) | Siempre coherentes |
+
+Para un cambio simple y uniforme sobre muchas filas, la consulta masiva es lo adecuado. Para un cambio que
+depende de reglas de negocio de cada entidad, es mejor modificarlas una a una.
+
+## 12.6. Sin transacción, falla
+
+Un `UPDATE` o un `DELETE` necesitan una transacción activa. Si el método del repositorio se llama **directamente**,
+sin pasar por un servicio con `@Transactional`:
+
+```text
+TransactionRequiredException: Executing an update/delete query
+```
+
+(Puede aparecer envuelta en `InvalidDataAccessApiUsageException`.) Por eso la anotación está en el **servicio** y
+no en el repositorio: el servicio decide dónde empieza y termina la transacción, y así varias operaciones se
+pueden combinar en una sola (página 13).
+
+El perfil `transacciones` lo demuestra: `PruebasTransacciones` llama primero directamente al repositorio (falla) y
+después al servicio (funciona).
+
+## 12.7. Borrar con una consulta derivada o con `@Modifying`
+
+La aplicación tiene dos formas de borrar piratas por tripulación:
+
+```java title="repositories/PirataRepository.java (extracto)"
+long deleteByTripulacionId(Long tripulacionId);                    // derivada
+
+@Modifying
+@Query("DELETE FROM Pirata p WHERE p.recompensa < :min")           // masiva
+int eliminarConRecompensaMenorQue(@Param("min") Long min);
+```
+
+| | `deleteBy...` (derivada) | `@Modifying` con `DELETE` |
+|---|---|---|
+| Qué hace Spring Data | **Carga** las entidades y las borra **una por una** | Ejecuta **un único** `DELETE` |
+| Sentencias | 1 `select` y N `delete` | 1 |
+| Ejecuta las reglas de las entidades | Sí | No |
+| ¿Necesita transacción? | Sí | Sí |
+
+El servicio de tripulaciones usa la derivada:
+
+```java title="services/TripulacionService.java (extracto)"
+@Transactional
+public long eliminarPiratas(Long tripulacionId) {
+    return pirataRepo.deleteByTripulacionId(tripulacionId);      // ya se ejecuta dentro de la transacción
+}
+```
+
+## 12.8. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| `TransactionRequiredException: Executing an update/delete query` | Se llama a un `@Modifying` o `deleteBy` sin transacción | Llamarlo desde un método de servicio con `@Transactional` |
+| `IllegalSelectQueryException: Expecting a SELECT Query ...` | Falta `@Modifying` en una consulta `UPDATE` o `DELETE` | Añadir `@Modifying` |
+| La pantalla muestra todavía la recompensa antigua | Se leyeron entidades que estaban cargadas antes del `UPDATE` | `clearAutomatically = true` |
+| 405 Method Not Allowed | El formulario envía por `GET`, pero la ruta es `@PostMapping` | `method="post"` en el formulario |
+| 400 Bad Request al enviar | Falta el campo `incremento` o no es un número | Comprobar el `name` del campo y su tipo |
+| Se puede subir una cantidad negativa | Solo se validó en el navegador | Validar también en el servidor |
+| Recargar la página vuelve a subir la recompensa | Se devolvió una vista tras el `POST` | Redirigir con `redirect:` |
+| La modificación no se guarda | El método del servicio es `readOnly` | Poner `@Transactional` propio en el método |
+
+## 12.9. Ejercicio guiado: expulsar a los piratas con poca recompensa
+
+### Enunciado
+
+En la ficha de una tripulación, añade un formulario **«Depurar»** con un campo numérico **«Recompensa mínima»**.
+Al enviarlo, se **borran** todos los piratas de esa tripulación cuya recompensa sea **inferior** a ese valor,
+usando **una sola** consulta de borrado. Muestra el mensaje «N pirata(s) expulsado(s)» o un error si el valor no es
+positivo.
+
+### Resultado esperado
+
+En «Baroque Works», con un mínimo de 30.000.000, se expulsa a **3** piratas (Gem, Galdino y Mikita) y quedan
+Sir Crocodile, Daz Bonez, Zala y Bentham. En la consola aparece un único `delete from pirata where ...`.
+
+### Paso 1. La consulta de borrado
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Una consulta `@Modifying` con `DELETE`, igual que `subirRecompensaTripulacion` pero borrando. Debe limitarse a los
+piratas **de esa tripulación**: ojo con `eliminarConRecompensaMenorQue`, que borra de **todas**.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué condiciones lleva?</summary>
+
+Dos, unidas con `AND`: que el pirata sea de la tripulación (comparando con la entidad) y que su recompensa sea
+menor que el mínimo. Recuerda `clearAutomatically` y `flushAutomatically`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@Modifying(clearAutomatically = true, flushAutomatically = true)
+@Query("DELETE FROM Pirata p WHERE p.tripulacion = :tripulacion AND p.recompensa ___ :minimo")
+int eliminarMenoresDe(@Param("tripulacion") Tripulacion tripulacion, @Param("minimo") Long minimo);
+```
+
+</details>
+
+### Paso 2. El método del servicio
+
+<details>
+<summary>Pista 1 · ¿Qué anotación necesita?</summary>
+
+Es una operación de escritura, y el servicio es `readOnly` a nivel de clase: necesita su propio
+`@Transactional`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué hace?</summary>
+
+Comprueba que la tripulación existe (el método `buscar` ya lo hace) y llama a la consulta, devolviendo el número
+de filas.
+
+</details>
+
+### Paso 3. La ruta del controlador
+
+<details>
+<summary>Pista 1 · ¿Qué ruta y qué método?</summary>
+
+`POST /tripulaciones/{id}/depurar`. Recibe el identificador por `@PathVariable` y el mínimo por `@RequestParam`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo valido?</summary>
+
+Igual que en `subirRecompensa`: si el mínimo no es positivo, mensaje de error; si lo es, se llama al servicio y se
+muestra el número de piratas expulsados. En ambos casos, redirección a la ficha.
+
+</details>
+
+### Paso 4. El formulario en la ficha
+
+<details>
+<summary>Pista 1 · ¿Dónde lo añado?</summary>
+
+En `tripulaciones/detalle.html`, junto al formulario de subir la recompensa. Copia su estructura y cambia la
+ruta, el nombre del campo y el texto del botón.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué valor inicial pongo?</summary>
+
+Uno que no borre nada importante por accidente. Un `value="1000000"` y `min="1"` es razonable.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="repositories/PirataRepository.java (añadir)"
+@Modifying(clearAutomatically = true, flushAutomatically = true)
+@Query("DELETE FROM Pirata p WHERE p.tripulacion = :tripulacion AND p.recompensa < :minimo")
+int eliminarMenoresDe(@Param("tripulacion") Tripulacion tripulacion, @Param("minimo") Long minimo);
+```
+
+```java title="services/TripulacionService.java (añadir)"
+@Transactional
+public int depurar(Long tripulacionId, Long minimo) {
+    Tripulacion tripulacion = buscar(tripulacionId);
+    return pirataRepo.eliminarMenoresDe(tripulacion, minimo);
+}
+```
+
+```java title="controllers/TripulacionController.java (añadir)"
+@PostMapping("/{id}/depurar")
+public String depurar(@PathVariable Long id,
+        @RequestParam Long minimo,
+        RedirectAttributes flash) {
+    if (minimo == null || minimo <= 0) {
+        flash.addFlashAttribute("error", "La recompensa mínima debe ser mayor que cero");
+    } else {
+        int borrados = service.depurar(id, minimo);
+        flash.addFlashAttribute("mensaje", borrados + " pirata(s) expulsado(s)");
+    }
+    return "redirect:/tripulaciones/" + id;
+}
+```
+
+```html title="templates/tripulaciones/detalle.html (añadir en el panel de operaciones)"
+<section class="panel">
+    <h2>Depurar</h2>
+    <p>Expulsa a los piratas con una recompensa inferior al mínimo indicado.</p>
+    <form class="form-linea" method="post" th:action="@{/tripulaciones/{id}/depurar(id=${tripulacion.id})}">
+        <input type="number" name="minimo" min="1" step="1000" value="1000000" required>
+        <button class="boton" type="submit">Depurar</button>
+    </form>
+</section>
+```
+
+Por qué funciona: el controlador valida el mínimo y delega en el servicio, que abre la transacción con
+`@Transactional`. La consulta `@Modifying` se traduce en un único
+`delete from pirata where tripulacion_id = ? and recompensa < ?`; `flushAutomatically` vuelca antes los cambios
+pendientes y `clearAutomatically` vacía después el contexto de persistencia, de modo que la ficha, que se pide
+en una petición nueva, muestra solo los piratas que quedan. Si se quitara `@Transactional` del servicio, la
+consulta fallaría con `TransactionRequiredException`.
+
+</details>
+
+## 12.10. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| Formulario de un solo campo | `@RequestParam` directo, con validación manual en el servidor |
+| `@Transactional` en el servicio | Abre la transacción de escritura; la clase es `readOnly` por defecto |
+| `@Modifying` | Obligatoria en `UPDATE` y `DELETE`; devuelve el número de filas afectadas |
+| `flushAutomatically` y `clearAutomatically` | Vuelcan lo pendiente antes y vacían el contexto después, para no leer datos antiguos |
+| Consulta masiva y entidades | Una sentencia frente a una por entidad; la masiva no ejecuta reglas de Java |
+| `deleteBy...` | Carga y borra una a una; también necesita transacción |
+| Sin transacción | `TransactionRequiredException` |
+| POST-Redirect-GET | Tras modificar, se redirige y se informa con un mensaje *flash* |

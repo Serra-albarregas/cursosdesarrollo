@@ -1,0 +1,533 @@
+---
+id: repaso-alta-elemento
+title: 7. Dar de alta un elemento con un formulario
+sidebar_label: 7. Alta con formulario
+sidebar_position: 7
+description: El proceso de dar de alta un pirata en dos peticiones. Mostrar el formulario, binding de los datos enviados, validación con Bean Validation y BindingResult, reglas de negocio con rejectValue, patrón POST-Redirect-GET y mensajes flash. Incluye un ejercicio guiado para crear el formulario de alta de un territorio.
+---
+
+# 7. Dar de alta un elemento con un formulario
+
+Crear un pirata nuevo es el único proceso de la aplicación que **escribe datos desde una pantalla**. Es también
+el más delicado: el usuario puede equivocarse, puede enviar datos incompletos o repetidos, y el servidor no debe
+fiarse de nada. Veremos el proceso completo; en la página 8 se amplía con los desplegables de las relaciones.
+
+## 7.1. Dos peticiones, no una
+
+```mermaid
+sequenceDiagram
+    participant N as Navegador
+    participant C as PirataController
+    participant S as PirataService
+    N->>C: GET /piratas/nuevo
+    C-->>N: 200 y el formulario vacío
+    N->>C: POST /piratas (datos del formulario)
+    C->>C: validar (Bean Validation y reglas de negocio)
+    alt hay errores
+        C-->>N: 200 y el formulario con los errores
+    else todo correcto
+        C->>S: crear(form)
+        S-->>C: Pirata guardado
+        C-->>N: 302 y Location /piratas
+        N->>C: GET /piratas
+        C-->>N: 200 y la lista con un mensaje
+    end
+```
+
+| Petición | Método | Qué hace |
+|---|---|---|
+| 1 | `GET /piratas/nuevo` | **Pide** el formulario vacío |
+| 2 | `POST /piratas` | **Envía** los datos para que se guarden |
+| 3 (solo si todo va bien) | `GET /piratas` | El navegador sigue la redirección y pide la lista |
+
+## 7.2. Mostrar el formulario vacío
+
+```java title="controllers/PirataController.java (extracto)"
+@GetMapping("/nuevo")
+public String nuevo(Model model) {
+    model.addAttribute("pirata", new PirataForm());
+    cargarOpciones(model);          // tripulaciones y frutas para los desplegables (página 8)
+    return "piratas/formulario";
+}
+```
+
+El formulario necesita un **objeto de formulario** donde volcar los datos: aquí, un `PirataForm` vacío. Debe
+existir en el `Model` aunque esté vacío, porque la plantilla se enlaza con él.
+
+## 7.3. La plantilla del formulario
+
+```html title="templates/piratas/formulario.html (extracto)"
+<form class="formulario" method="post" th:action="@{/piratas}" th:object="${pirata}" novalidate>
+
+    <div class="campo" th:classappend="${#fields.hasErrors('nombre')} ? 'con-error'">
+        <label for="nombre">Nombre</label>
+        <input id="nombre" type="text" th:field="*{nombre}">
+        <small class="error" th:if="${#fields.hasErrors('nombre')}" th:errors="*{nombre}"></small>
+    </div>
+
+    <!-- ... más campos ... -->
+
+    <button class="boton" type="submit">Guardar pirata</button>
+</form>
+```
+
+| Elemento | Qué hace |
+|---|---|
+| `method="post"` | Los datos viajan en el **cuerpo** de la petición, no en la dirección |
+| `th:action="@{/piratas}"` | A qué dirección se envía el formulario |
+| `th:object="${pirata}"` | Enlaza el formulario con el objeto `pirata` del `Model` |
+| `th:field="*{nombre}"` | Genera `id`, `name` y `value` del campo a partir del atributo `nombre` del objeto |
+| `*{...}` | Expresión de **selección**: se evalúa sobre el objeto de `th:object`, no sobre el `Model` entero |
+| `novalidate` | Desactiva las validaciones del navegador para que se vean las del servidor |
+| `#fields.hasErrors('nombre')` | Verdadero si hay errores de validación en ese campo |
+| `th:errors="*{nombre}"` | Escribe los mensajes de error del campo |
+| `th:classappend` | Añade una clase CSS solo si se cumple la condición (`con-error` pinta el campo en rojo) |
+
+`th:field="*{nombre}"` produce un HTML como este, que además rellena el `value` cuando se vuelve a mostrar el
+formulario con los datos escritos:
+
+```html
+<input id="nombre" type="text" name="nombre" value="">
+```
+
+## 7.4. El envío y el *binding*
+
+Al pulsar «Guardar», el navegador envía una petición `POST` con los campos **codificados** en el cuerpo:
+
+```text
+POST /piratas HTTP/1.1
+Host: localhost:8080
+Content-Type: application/x-www-form-urlencoded
+
+nombre=Brook&tripulacionId=1&frutaId=&recompensa=83000000&descripcion=Esqueleto+m%C3%BAsico
+```
+
+Cada pareja `nombre=valor` corresponde a un campo con ese `name`. Los espacios se codifican como `+` y los
+caracteres especiales como `%C3%BA` (una `ú`). Un campo sin rellenar viaja vacío (`frutaId=`).
+
+El **binding** es el proceso por el que Spring crea un `PirataForm` y copia en él cada valor, **llamando al
+*setter* cuyo nombre coincide con el del campo**, convirtiendo el tipo cuando hace falta:
+
+| Parámetro | Atributo | Resultado |
+|---|---|---|
+| `nombre=Brook` | `String nombre` | `"Brook"` |
+| `recompensa=83000000` | `Long recompensa` | `83000000L` (convertido de texto a número) |
+| `frutaId=` | `Long frutaId` | `null` |
+| `descripcion=` | `String descripcion` | `""` (cadena vacía, no `null`) |
+
+```java title="controllers/PirataController.java (extracto)"
+@PostMapping
+public String guardar(@Valid @ModelAttribute("pirata") PirataForm form,
+        BindingResult result,
+        Model model,
+        RedirectAttributes flash) {
+    // ...
+}
+```
+
+`@ModelAttribute("pirata")` indica que el objeto se construye por *binding* y se deja en el `Model` con ese
+nombre, para que la plantilla pueda volver a usarlo.
+
+## 7.5. La validación
+
+```java title="dto/PirataForm.java (extracto)"
+@NotBlank(message = "El nombre es obligatorio")
+@Size(min = 2, max = 60, message = "El nombre debe tener entre 2 y 60 caracteres")
+private String nombre;
+
+@NotNull(message = "Debes elegir una tripulación")
+private Long tripulacionId;
+
+@NotNull(message = "La recompensa es obligatoria")
+@PositiveOrZero(message = "La recompensa no puede ser negativa")
+private Long recompensa;
+```
+
+| Anotación | Se cumple cuando... |
+|---|---|
+| `@NotNull` | El valor no es `null` |
+| `@NotBlank` | El texto no es `null`, ni vacío, ni solo espacios |
+| `@Size(min, max)` | La longitud del texto está dentro del rango |
+| `@PositiveOrZero` | El número es mayor o igual que cero |
+| `@Min(n)` / `@Max(n)` | El número es mayor o igual / menor o igual que `n` |
+
+La clave está en la combinación de dos piezas del parámetro:
+
+| Pieza | Qué hace |
+|---|---|
+| `@Valid` | Pide a Spring que **valide** el objeto después del *binding* |
+| `BindingResult` | Recoge el resultado: los errores de conversión y de validación. **Tiene que ir justo después** del objeto validado |
+
+Con `BindingResult` en la firma, un error **no lanza excepción**: el método se ejecuta igualmente y tú decides
+qué hacer con los errores.
+
+```java
+if (result.hasErrors()) {
+    cargarOpciones(model);
+    return "piratas/formulario";      // se vuelve a mostrar el formulario
+}
+```
+
+Al devolver la **vista** (no una redirección), la respuesta es un `200 OK` con el mismo formulario. Como el objeto
+`pirata` sigue en el `Model`, los campos aparecen rellenos con lo que el usuario escribió, y `th:errors` muestra
+los mensajes.
+
+:::note
+Si falta BindingResult, hay un error 400
+Cuando un parámetro lleva `@Valid` y **no** va seguido de un `BindingResult`, un dato inválido lanza una
+excepción y Spring responde con `400 Bad Request` sin mostrar el formulario. Para mostrar los errores en la
+propia página hay que declarar el `BindingResult`.
+:::
+
+## 7.6. Reglas que Bean Validation no puede comprobar
+
+Algunas reglas necesitan consultar la base de datos, y las anotaciones no pueden hacerlo: «no puede haber dos
+piratas con el mismo nombre», «una fruta solo puede tener un dueño». Se comprueban en el controlador, apoyándose
+en el servicio, y se **añaden al mismo `BindingResult`**:
+
+```java
+if (!result.hasFieldErrors("nombre") && pirataService.existeNombre(form.getNombre().trim())) {
+    result.rejectValue("nombre", "duplicado", "Ya existe un pirata con ese nombre");
+}
+if (form.getFrutaId() != null && pirataService.frutaOcupada(form.getFrutaId())) {
+    result.rejectValue("frutaId", "ocupada", "Esa Fruta del Diablo ya tiene dueño");
+}
+```
+
+`rejectValue(campo, código, mensaje)` registra un error en un campo. Desde ese momento es indistinguible de un
+error de anotación: `result.hasErrors()` será verdadero, y `th:errors` lo mostrará bajo el campo. Observa que no
+se lanza ninguna excepción.
+
+La primera comprobación solo se hace si el nombre **no tiene ya otro error** (`!result.hasFieldErrors("nombre")`),
+para no consultar la base de datos con un nombre vacío.
+
+## 7.7. POST-Redirect-GET
+
+Si todo es correcto, el controlador guarda el pirata y **no devuelve una vista**, sino una redirección:
+
+```java
+Pirata creado = pirataService.crear(form);
+flash.addFlashAttribute("mensaje", "¡" + creado.getNombre() + " se ha hecho a la mar!");
+return "redirect:/piratas";
+```
+
+La respuesta no contiene HTML. Es una orden para el navegador:
+
+```text
+HTTP/1.1 302 Found
+Location: /piratas
+```
+
+El navegador obedece y hace un `GET /piratas`. Esta secuencia (*Post, Redirect, Get*) resuelve un problema
+clásico: si tras el `POST` se mostrara directamente la lista y el usuario pulsara F5, el navegador **volvería a
+enviar el formulario** y se crearía el pirata por segunda vez. Con la redirección, F5 solo repite el `GET`.
+
+### El mensaje que sobrevive a la redirección
+
+La redirección crea una petición **nueva**, y los datos del `Model` de la anterior se pierden. Para llevar un
+mensaje a la siguiente petición se usa un **atributo *flash***:
+
+| Mecanismo | Dura |
+|---|---|
+| `model.addAttribute(...)` | Una petición |
+| `flash.addFlashAttribute(...)` | Se guarda en la sesión y está disponible **en la petición siguiente** (la redirección); después desaparece |
+
+```html title="templates/piratas/lista.html (extracto)"
+<p class="aviso" th:if="${mensaje}" th:text="${mensaje}"></p>
+```
+
+El mensaje solo se pinta si existe (`th:if="${mensaje}"`) y no vuelve a aparecer al recargar.
+
+Para verlo, abre la pestaña **Red** del navegador, crea un pirata y observa dos filas: un `POST piratas` con
+estado `302` y un `GET piratas` con estado `200`.
+
+## 7.8. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| `Neither BindingResult nor plain target object for bean name 'pirata' available as request attribute` | La plantilla usa `th:object="${pirata}"` pero el controlador no dejó ese objeto en el `Model` | Añadir `model.addAttribute("pirata", new PirataForm())`, también al volver con errores |
+| El formulario se envía pero no pasa nada | Falta `method="post"` (se envía por `GET`) o el `th:action` no coincide con la ruta | Comprobar el método y la dirección |
+| `405 Method Not Allowed` | El método HTTP no coincide con el del controlador | Alinear `method="post"` con `@PostMapping` |
+| `400 Bad Request` al enviar | Falta el `BindingResult`, o un campo no se puede convertir (texto en un `Long`) | Declarar `BindingResult` justo detrás del objeto `@Valid` |
+| El mensaje de error aparece como `Failed to convert property value...` | Un tipo no se puede convertir y no hay mensaje propio | Usar `type="number"` en el campo, o definir mensajes en `messages.properties` |
+| Al recargar la página se duplica el elemento | Se devuelve una vista tras el `POST` en lugar de redirigir | Redirigir con `redirect:` |
+| El mensaje de confirmación no aparece | Se usó `addAttribute` en lugar de `addFlashAttribute`, o falta el `th:if` en la lista | Usar atributos *flash* |
+| Los campos aparecen vacíos tras un error | Al volver al formulario no se mantiene el objeto en el `Model` | Usar `@ModelAttribute` con el nombre de la plantilla |
+
+## 7.9. Ejercicio guiado: el formulario de alta de un territorio
+
+Vas a repetir el proceso completo con otro elemento de la aplicación que todavía no se puede crear desde la web.
+
+### Enunciado
+
+Añade a los territorios la posibilidad de darlos de alta:
+
+- `GET /territorios/nuevo` muestra un formulario con **nombre** (obligatorio, de 2 a 60 caracteres) y
+  **descripción** (opcional, hasta 200 caracteres).
+- `POST /territorios` valida los datos. Si hay errores, vuelve a mostrar el formulario con los mensajes. Si el
+  nombre ya existe (sin distinguir mayúsculas), muestra el error «Ya existe un territorio con ese nombre».
+- Si todo es correcto, guarda el territorio, redirige a `/territorios` y muestra el mensaje «Territorio creado:
+  (nombre)».
+- La lista de territorios incluye un botón «Nuevo territorio».
+
+### Resultado esperado
+
+Al enviar el formulario vacío aparece «El nombre es obligatorio» bajo el campo. Al crear «Isla Gyojin» aparece
+el error de duplicado. Al crear «Wano» se vuelve a la lista con el mensaje y el territorio aparece en ella.
+
+### Paso 1. El objeto del formulario
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Una clase sencilla (un DTO) con solo los campos del formulario y sus anotaciones de validación. Mira
+`PirataForm`: es el modelo.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué anotaciones lleva cada campo?</summary>
+
+El nombre es obligatorio y su longitud va de 2 a 60: `@NotBlank` y `@Size(min, max)`. La descripción es
+opcional, así que solo necesita un máximo. Cada anotación lleva su `message`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@Data
+public class TerritorioForm {
+
+    @NotBlank(message = "El nombre es obligatorio")
+    @Size(min = __, max = __, message = "El nombre debe tener entre 2 y 60 caracteres")
+    private String nombre;
+
+    @Size(max = ___, message = "Máximo 200 caracteres")
+    private String descripcion;
+}
+```
+
+</details>
+
+### Paso 2. Saber si el nombre ya existe
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Una consulta derivada en `TerritorioRepository` que devuelva un `boolean`. Hay palabras clave para «existe»
+y para «sin distinguir mayúsculas».
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué nombre le doy?</summary>
+
+El patrón es `existsBy` + atributo + `IgnoreCase`.
+
+</details>
+
+### Paso 3. El servicio
+
+<details>
+<summary>Pista 1 · ¿Qué hace falta?</summary>
+
+Dos métodos: uno de **lectura** para comprobar el nombre y otro de **escritura** que cree el territorio a
+partir del formulario.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo se marca la escritura?</summary>
+
+`TerritorioService` es `readOnly` a nivel de clase. El método que guarda necesita su propio `@Transactional`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@Transactional
+public Territorio crear(TerritorioForm form) {
+    Territorio territorio = new Territorio();
+    territorio.setNombre(form.getNombre().trim());
+    territorio.setDescripcion(form.getDescripcion());
+    return repo.______(territorio);
+}
+```
+
+</details>
+
+### Paso 4. El controlador
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Dos métodos nuevos: uno `@GetMapping("/nuevo")` que prepara el formulario y otro `@PostMapping` que procesa
+el envío. Sigue el esquema de `PirataController`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿En qué orden se hace el `POST`?</summary>
+
+Primero las comprobaciones de validación (`@Valid` y `BindingResult`), después la regla del nombre repetido con
+`rejectValue`, y solo si no hay errores, guardar y redirigir con un mensaje *flash*.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+if (!result.hasFieldErrors("nombre") && service.existeNombre(form.getNombre().trim())) {
+    result.rejectValue("nombre", "duplicado", "Ya existe un territorio con ese nombre");
+}
+if (result.hasErrors()) {
+    return "territorios/______";
+}
+```
+
+</details>
+
+### Paso 5. Las plantillas
+
+<details>
+<summary>Pista 1 · ¿Qué debo crear?</summary>
+
+`templates/territorios/formulario.html`, copiando la estructura del formulario de pirata pero con solo dos campos.
+Y en `territorios/lista.html`, un enlace con aspecto de botón y el hueco para el mensaje *flash*.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo se llama el objeto del formulario?</summary>
+
+El que pongas en `model.addAttribute(...)` en el controlador. La plantilla debe usar el mismo nombre en
+`th:object`.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="dto/TerritorioForm.java"
+@Data
+public class TerritorioForm {
+
+    @NotBlank(message = "El nombre es obligatorio")
+    @Size(min = 2, max = 60, message = "El nombre debe tener entre 2 y 60 caracteres")
+    private String nombre;
+
+    @Size(max = 200, message = "Máximo 200 caracteres")
+    private String descripcion;
+}
+```
+
+```java title="repositories/TerritorioRepository.java (añadir)"
+boolean existsByNombreIgnoreCase(String nombre);
+```
+
+```java title="services/TerritorioService.java (añadir)"
+public boolean existeNombre(String nombre) {
+    return repo.existsByNombreIgnoreCase(nombre);
+}
+
+@Transactional
+public Territorio crear(TerritorioForm form) {
+    Territorio territorio = new Territorio();
+    territorio.setNombre(form.getNombre().trim());
+    territorio.setDescripcion(form.getDescripcion());
+    return repo.save(territorio);
+}
+```
+
+```java title="controllers/TerritorioController.java (añadir)"
+@GetMapping("/nuevo")
+public String nuevo(Model model) {
+    model.addAttribute("territorio", new TerritorioForm());
+    return "territorios/formulario";
+}
+
+@PostMapping
+public String guardar(@Valid @ModelAttribute("territorio") TerritorioForm form,
+        BindingResult result,
+        RedirectAttributes flash) {
+
+    if (!result.hasFieldErrors("nombre") && service.existeNombre(form.getNombre().trim())) {
+        result.rejectValue("nombre", "duplicado", "Ya existe un territorio con ese nombre");
+    }
+    if (result.hasErrors()) {
+        return "territorios/formulario";
+    }
+    Territorio creado = service.crear(form);
+    flash.addFlashAttribute("mensaje", "Territorio creado: " + creado.getNombre());
+    return "redirect:/territorios";
+}
+```
+
+```html title="templates/territorios/formulario.html"
+<!DOCTYPE html>
+<html lang="es" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{fragments :: head('Nuevo territorio')}"></head>
+<body>
+<header th:replace="~{fragments :: cabecera}"></header>
+
+<main class="contenedor">
+    <h1 class="titulo">Nuevo territorio</h1>
+
+    <form class="formulario" method="post" th:action="@{/territorios}" th:object="${territorio}" novalidate>
+
+        <div class="campo" th:classappend="${#fields.hasErrors('nombre')} ? 'con-error'">
+            <label for="nombre">Nombre</label>
+            <input id="nombre" type="text" th:field="*{nombre}">
+            <small class="error" th:if="${#fields.hasErrors('nombre')}" th:errors="*{nombre}"></small>
+        </div>
+
+        <div class="campo" th:classappend="${#fields.hasErrors('descripcion')} ? 'con-error'">
+            <label for="descripcion">Descripción (opcional)</label>
+            <textarea id="descripcion" rows="3" th:field="*{descripcion}"></textarea>
+            <small class="error" th:if="${#fields.hasErrors('descripcion')}" th:errors="*{descripcion}"></small>
+        </div>
+
+        <div class="acciones">
+            <button class="boton" type="submit">Guardar territorio</button>
+            <a class="boton boton-sec" th:href="@{/territorios}">Cancelar</a>
+        </div>
+    </form>
+</main>
+</body>
+</html>
+```
+
+```html title="templates/territorios/lista.html (debajo del h1)"
+<p class="aviso" th:if="${mensaje}" th:text="${mensaje}"></p>
+<p class="centrado"><a class="boton" th:href="@{/territorios/nuevo}">Nuevo territorio</a></p>
+```
+
+Imports nuevos en el controlador: `jakarta.validation.Valid`, `ModelAttribute`, `PostMapping`,
+`BindingResult`, `RedirectAttributes` y `TerritorioForm`.
+
+Por qué funciona: el `POST` recorre las tres comprobaciones en orden (anotaciones, regla de negocio con
+`rejectValue` y, si todo es correcto, guardado). `/territorios/nuevo` no choca con `/territorios/{id}` porque
+la ruta fija gana a la que tiene variable. La redirección evita que F5 duplique el territorio, y el mensaje
+viaja como atributo *flash*.
+
+</details>
+
+## 7.10. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| Dos peticiones | `GET` para mostrar el formulario y `POST` para procesarlo |
+| Objeto del formulario | Debe estar en el `Model` y enlazarse con `th:object` y `th:field="*{...}"` |
+| *Binding* | Spring crea el objeto y copia cada parámetro en el atributo del mismo nombre, convirtiendo tipos |
+| `@Valid` y `BindingResult` | Validan el objeto y recogen los errores sin lanzar excepción; el `BindingResult` va justo detrás |
+| Volver al formulario | Con errores se devuelve la **vista** (200), con los datos y los mensajes |
+| `rejectValue` | Convierte una regla de negocio (nombre repetido) en un error de campo |
+| POST-Redirect-GET | Tras guardar se redirige (302) para que recargar no reenvíe el formulario |
+| Atributos *flash* | Llevan un mensaje a la petición siguiente, solo una vez |

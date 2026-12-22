@@ -1,0 +1,367 @@
+---
+id: repaso-paginar
+title: 5. Paginar los resultados
+sidebar_label: 5. Paginar
+sidebar_position: 5
+description: El proceso de navegar por páginas de resultados. Pageable, PageRequest y Page, las dos consultas que lanza la paginación, orden estable con desempate, qué hacer con una página que no existe, cómo se construyen los enlaces de la barra de paginación y diferencias entre Page, Slice y List. Incluye un ejercicio guiado para paginar un listado con un DTO.
+---
+
+# 5. Paginar los resultados
+
+Con 124 piratas, mostrarlos todos de golpe sería lento y poco manejable. La **paginación** reparte los
+resultados en trozos pequeños: la base de datos solo devuelve los de la página pedida, y la pantalla ofrece
+enlaces para moverse entre ellas.
+
+## 5.1. Las piezas de la paginación
+
+```mermaid
+flowchart LR
+    U[URL con page y size] --> C[Controlador: PageRequest]
+    C --> S[Servicio]
+    S --> R[Repositorio: Pageable]
+    R --> BD[(Dos consultas: datos y recuento)]
+    BD --> P[Page de Pirata]
+    P --> V[Plantilla: carteles y enlaces]
+```
+
+| Pieza | Qué es | Dónde se usa |
+|---|---|---|
+| `Pageable` | La **petición** de una página: número, tamaño y orden | Último parámetro de los métodos del repositorio |
+| `PageRequest` | La implementación habitual de `Pageable`; se crea con `PageRequest.of(...)` | Controlador |
+| `Page<T>` | La **respuesta**: los elementos de la página y datos sobre el total | Lo que devuelve el repositorio |
+
+```java
+PageRequest.of(page, size, sort)
+```
+
+| Argumento | Significado |
+|---|---|
+| `page` | Número de página, **empezando en 0** |
+| `size` | Cuántos elementos tiene cada página |
+| `sort` | Criterio de orden (opcional) |
+
+### Qué contiene un `Page`
+
+| Método | Devuelve | Ejemplo con 124 piratas y `size=4`, tercera página |
+|---|---|---|
+| `getContent()` | Los elementos de esta página | 4 piratas |
+| `getNumber()` | Número de página actual, desde 0 | `2` |
+| `getSize()` | Tamaño de página | `4` |
+| `getTotalElements()` | Total de elementos de la consulta | `124` |
+| `getTotalPages()` | Total de páginas | `31` |
+| `hasNext()` / `hasPrevious()` | Si hay página siguiente / anterior | `true` / `true` |
+| `isFirst()` / `isLast()` | Si es la primera / la última | `false` / `false` |
+
+## 5.2. Las dos consultas
+
+Pedir una página lanza **dos** sentencias SQL, no una:
+
+```sql
+-- 1. Los datos de la página
+select ... from pirata p1_0
+where ...
+order by p1_0.recompensa desc, p1_0.id
+offset ? rows fetch first ? rows only
+
+-- 2. El recuento total, para saber cuántas páginas hay
+select count(p1_0.id) from pirata p1_0
+where ...
+```
+
+| Sentencia | Qué hace | Cuál es su coste |
+|---|---|---|
+| Con `offset ... fetch first` | Se salta `page × size` filas y devuelve `size` | Solo trae las filas de la página |
+| Con `count` | Cuenta cuántas filas cumplen el filtro | Recorre todas las coincidencias, pero devuelve un solo número |
+
+Para la tercera página (`page=2`) con `size=4`, la primera consulta se salta 8 filas y devuelve 4.
+
+## 5.3. El orden estable
+
+Paginar solo tiene sentido si el orden es **siempre el mismo**. Si dos piratas tienen la misma recompensa, la
+base de datos puede devolverlos en un orden distinto en cada consulta, y al cambiar de página uno podría
+aparecer repetido y otro no aparecer nunca. La solución es un segundo criterio que nunca empate:
+
+```java
+Sort sort = Sort.by(direccion, CAMPOS_ORDEN.get(campo)).and(Sort.by(Sort.Direction.ASC, "id"));
+```
+
+El `id` es único, así que el orden queda totalmente determinado.
+
+## 5.4. Una página que no existe
+
+Si el usuario filtra estando en la página 7 y el filtro devuelve solo dos páginas, `page=6` ya no existe. En vez
+de mostrar una página vacía, el **servicio** vuelve a pedir la última:
+
+```java title="services/PirataService.java"
+public Page<Pirata> filtrar(String nombre, Long tripulacionId, Long recompensaMin, Pageable pageable) {
+    Page<Pirata> pagina = repo.filtrar(nombre, tripulacionId, recompensaMin, pageable);
+
+    // Si piden una página que ya no existe (p. ej. al filtrar desde la página 3), devolvemos la última
+    if (pagina.getTotalPages() > 0 && pageable.getPageNumber() >= pagina.getTotalPages()) {
+        pagina = repo.filtrar(nombre, tripulacionId, recompensaMin,
+                pageable.withPage(pagina.getTotalPages() - 1));
+    }
+    return pagina;
+}
+```
+
+`pageable.withPage(n)` crea una copia de la misma petición, con el mismo tamaño y orden, pero otra página. Por
+eso el controlador, después de llamar al servicio, usa `pagina.getNumber()` y no el `page` que recibió.
+
+## 5.5. La barra de paginación
+
+El controlador prepara tres cosas para la plantilla:
+
+```java title="controllers/PirataController.java (extracto)"
+// URL base con todos los filtros (menos la página)
+UriComponentsBuilder uri = UriComponentsBuilder.fromPath("/piratas");
+if (nombre != null)
+    uri.queryParam("nombre", nombre);
+// ... resto de filtros ...
+uri.queryParam("orden", campo).queryParam("dir", dirTexto).queryParam("size", size);
+
+model.addAttribute("urlBase", uri.build().encode().toUriString() + "&page=");
+model.addAttribute("inicioVentana", Math.max(0, page - 2));
+model.addAttribute("finVentana", Math.min(pagina.getTotalPages() - 1, page + 2));
+```
+
+| Atributo | Valor de ejemplo | Para qué sirve |
+|---|---|---|
+| `urlBase` | `/piratas?nombre=lu&orden=nombre&dir=asc&size=4&page=` | Termina en `page=`: basta añadirle un número para tener el enlace de cualquier página, **conservando todos los filtros** |
+| `inicioVentana` | `0` | Primer número de página que se muestra |
+| `finVentana` | `4` | Último número de página que se muestra |
+
+La «ventana» evita mostrar 31 números: solo se enseñan las dos páginas anteriores y las dos siguientes a la actual.
+
+```html title="templates/piratas/lista.html (extracto)"
+<nav class="paginacion" th:if="${pagina.totalPages > 1}" aria-label="Paginación">
+    <a th:if="${pagina.hasPrevious()}" th:href="@{${urlBase + (pagina.number - 1)}}">‹ Anterior</a>
+    <span th:unless="${pagina.hasPrevious()}" class="desactivado">‹ Anterior</span>
+
+    <th:block th:each="i : ${#numbers.sequence(inicioVentana, finVentana)}">
+        <span th:if="${i == pagina.number}" class="actual" th:text="${i + 1}">1</span>
+        <a th:unless="${i == pagina.number}" th:href="@{${urlBase + i}}" th:text="${i + 1}">2</a>
+    </th:block>
+
+    <a th:if="${pagina.hasNext()}" th:href="@{${urlBase + (pagina.number + 1)}}">Siguiente ›</a>
+    <span th:unless="${pagina.hasNext()}" class="desactivado">Siguiente ›</span>
+</nav>
+```
+
+| Detalle | Explicación |
+|---|---|
+| `th:if="${pagina.totalPages > 1}"` | Con una sola página no hace falta barra |
+| `#numbers.sequence(inicioVentana, finVentana)` | Genera la lista de números de la ventana |
+| `th:href="@{${urlBase + i}}"` | Dentro de `@{...}` se puede evaluar una expresión: aquí, la URL base más el número |
+| `i + 1` | Las páginas se numeran desde 0, pero a las personas se les muestran desde 1 |
+| `th:if` / `th:unless` | Muestra el enlace si existe la página, o un texto apagado si no |
+
+## 5.6. `Page`, `Slice` o `List`
+
+El repositorio de piratas contiene ejemplos de las tres formas de recibir una página:
+
+| Tipo devuelto | Consultas que lanza | Qué sabe | Cuándo usarlo |
+|---|---|---|---|
+| `Page<T>` | Datos y recuento | Total de elementos y de páginas | Listados con barra de páginas |
+| `Slice<T>` | Solo datos (pide uno más para saber si hay siguiente) | Solo si hay página siguiente | «Cargar más» o desplazamiento infinito |
+| `List<T>` con `Pageable` | Solo datos | Nada | Limitar resultados sin metadatos |
+
+## 5.7. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| La primera página es la 1 y falla | Las páginas de Spring empiezan en 0 | Pedir `page=0` y mostrar `número + 1` |
+| Un pirata aparece en dos páginas, o ninguna | Orden con empates | Añadir un criterio final único (`id`) |
+| `HHH90003004: firstResult/maxResults specified with collection fetch; applying in memory` | Paginar una consulta con `join fetch` de una **colección** | Usar `@EntityGraph` solo con relaciones a uno, o un DTO con recuentos |
+| Los filtros desaparecen al cambiar de página | Los enlaces no conservan los parámetros | Construir la URL base con todos los filtros |
+| Una página vacía con una barra que no cuadra | Se pide un número de página mayor que el total | Corregirla en el servicio, como en el apartado 5.4 |
+| La consulta con `Page` falla por la cláusula del recuento | La consulta `@Query` es compleja y Spring no puede derivar el recuento | Escribir `countQuery` a mano |
+
+## 5.8. Ejercicio guiado: paginar el listado de tripulaciones
+
+El listado de tripulaciones muestra las 48 de golpe. Vas a paginarlo de diez en diez, usando un DTO con los
+recuentos ya calculados.
+
+### Enunciado
+
+Pagina `GET /tripulaciones`: diez tripulaciones por página, ordenadas por nombre, con enlaces **Anterior** y
+**Siguiente** y un texto «Página X de Y». Debe aceptar el parámetro `page` (`/tripulaciones?page=2`).
+
+### Resultado esperado
+
+La primera página muestra diez tripulaciones por orden alfabético y un «Página 1 de 5». «Anterior» aparece
+apagado en la primera página y «Siguiente» en la última.
+
+### Paso 1. La consulta paginada
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+El repositorio ya tiene `listarResumen()`, que devuelve una lista de `TripulacionResumen` (el DTO) en una
+consulta `@Query` con `select new`. Hace falta una versión que devuelva `Page` y reciba un `Pageable`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué hay que cambiar de la consulta?</summary>
+
+Dos cosas. El `order by` fijo sobra: el orden llegará dentro del `Pageable`. Y el recuento de una consulta con
+`select new` y `size(...)` es mejor escribirlo a mano con `countQuery`, en lugar de dejar que Spring lo derive.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@Query(value = """
+        select new com.serra.piratas.dto.TripulacionResumen(
+                t.id, t.nombre, t.descripcion, size(t.piratas), size(t.territorios))
+        from Tripulacion t
+        """,
+        countQuery = "select count(t) from ______ t")
+Page<TripulacionResumen> listarResumenPaginado(Pageable pageable);
+```
+
+</details>
+
+### Paso 2. El método del servicio
+
+<details>
+<summary>Pista 1 · ¿Quién crea el `PageRequest`?</summary>
+
+Aquí lo crea el servicio, porque el tamaño y el orden son decisiones de la aplicación y no del usuario.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué debo controlar?</summary>
+
+El número de página llega de la URL: no debe ser negativo. El tamaño es fijo: 10. El orden es por `nombre`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+public Page<TripulacionResumen> listarResumenPaginado(int page) {
+    return repo.listarResumenPaginado(PageRequest.of(Math.max(page, 0), __, Sort.by("______")));
+}
+```
+
+</details>
+
+### Paso 3. El controlador
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Un `@RequestParam` para `page`, con valor por defecto, y enviar la `Page` entera al `Model`: la plantilla
+necesita saber el total de páginas y si hay siguiente o anterior.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué nombre le doy al atributo?</summary>
+
+La plantilla de la lista de piratas lo llama `pagina`. Usa el mismo nombre para ser coherente.
+
+</details>
+
+### Paso 4. La plantilla
+
+<details>
+<summary>Pista 1 · ¿Qué debo cambiar en la tabla?</summary>
+
+El `th:each` ya no recorre `${tripulaciones}` (una lista), sino el contenido de la página: `pagina.content`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo hago los enlaces?</summary>
+
+Un enlace de Thymeleaf admite parámetros entre paréntesis: `@{/tripulaciones(page=${...})}`. Dentro de las
+llaves puedes hacer operaciones, como `pagina.number + 1`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```html
+<a th:if="${pagina.hasNext()}" th:href="@{/tripulaciones(page=${pagina.number + __})}">Siguiente ›</a>
+```
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="repositories/TripulacionRepository.java (añadir)"
+@Query(value = """
+        select new com.serra.piratas.dto.TripulacionResumen(
+                t.id, t.nombre, t.descripcion, size(t.piratas), size(t.territorios))
+        from Tripulacion t
+        """,
+        countQuery = "select count(t) from Tripulacion t")
+Page<TripulacionResumen> listarResumenPaginado(Pageable pageable);
+```
+
+```java title="services/TripulacionService.java (añadir)"
+public Page<TripulacionResumen> listarResumenPaginado(int page) {
+    return repo.listarResumenPaginado(PageRequest.of(Math.max(page, 0), 10, Sort.by("nombre")));
+}
+```
+
+```java title="controllers/TripulacionController.java (sustituir listar)"
+@GetMapping
+public String listar(@RequestParam(defaultValue = "0") int page, Model model) {
+    model.addAttribute("pagina", service.listarResumenPaginado(page));
+    return "tripulaciones/lista";
+}
+```
+
+```html title="templates/tripulaciones/lista.html (cambiar el th:each y añadir la barra)"
+<tr th:each="t : ${pagina.content}">
+    <td><a th:href="@{/tripulaciones/{id}(id=${t.id()})}" th:text="${t.nombre()}">Tripulación</a></td>
+    <td th:text="${t.descripcion()}">Descripción</td>
+    <td th:text="${t.piratas()}">0</td>
+    <td th:text="${t.territorios()}">0</td>
+</tr>
+```
+
+```html title="templates/tripulaciones/lista.html (debajo de la tabla)"
+<nav class="paginacion" th:if="${pagina.totalPages > 1}" aria-label="Paginación">
+    <a th:if="${pagina.hasPrevious()}" th:href="@{/tripulaciones(page=${pagina.number - 1})}">‹ Anterior</a>
+    <span th:unless="${pagina.hasPrevious()}" class="desactivado">‹ Anterior</span>
+
+    <span class="actual" th:text="|Página ${pagina.number + 1} de ${pagina.totalPages}|">Página 1 de 5</span>
+
+    <a th:if="${pagina.hasNext()}" th:href="@{/tripulaciones(page=${pagina.number + 1})}">Siguiente ›</a>
+    <span th:unless="${pagina.hasNext()}" class="desactivado">Siguiente ›</span>
+</nav>
+```
+
+Los imports nuevos son `Page`, `PageRequest`, `Pageable` y `Sort` (de `org.springframework.data.domain`).
+
+Por qué funciona: el controlador no sabe cuántas tripulaciones hay; recibe una `Page` que ya trae el contenido
+y el total de páginas. En la consola aparecen dos consultas: una con `offset ... fetch first` para los diez
+elementos y otra con `count`.
+
+</details>
+
+## 5.9. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| `PageRequest.of(page, size, sort)` | Describe la página pedida; la numeración empieza en 0 |
+| `Page<T>` | Contenido de la página más totales: `getTotalPages()`, `hasNext()`... |
+| Dos consultas | Una con `offset` y `fetch first` para los datos, otra con `count` para el total |
+| Orden estable | Un último criterio único (`id`) evita repeticiones entre páginas |
+| Página inexistente | El servicio vuelve a pedir la última con `withPage` |
+| Enlaces | `urlBase` acaba en `page=` y conserva todos los filtros; la «ventana» limita los números mostrados |
+| `Slice` y `List` | `Slice` solo sabe si hay siguiente; `List` con `Pageable` solo limita |
+| DTO con `countQuery` | Una consulta `select new` paginada necesita su recuento escrito a mano |

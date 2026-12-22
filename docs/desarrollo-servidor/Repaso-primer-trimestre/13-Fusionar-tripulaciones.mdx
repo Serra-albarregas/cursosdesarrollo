@@ -1,0 +1,523 @@
+---
+id: repaso-fusionar-tripulaciones
+title: 13. Fusionar tripulaciones, una transacción de varios pasos
+sidebar_label: 13. Fusionar y transacciones
+sidebar_position: 13
+description: El proceso de una operación con varios pasos que debe hacerse entera o no hacerse. Qué es una transacción, commit y rollback, @Transactional y el proxy de Spring como aspecto, detección automática de cambios, readOnly, reglas de rollback con excepciones comprobadas y no comprobadas, cuándo @Transactional no funciona, LazyInitializationException y open-in-view. Incluye un ejercicio guiado para retirar un pirata y disolver su tripulación si queda vacía.
+---
+
+# 13. Fusionar tripulaciones: una transacción de varios pasos
+
+La ficha de una tripulación permite **fusionarla** con otra: sus piratas y sus territorios pasan a la de destino y
+la de origen desaparece. Son varios pasos, y si uno falla a mitad no puede quedar el trabajo a medias (piratas
+movidos pero la tripulación sin borrar, o al revés). Este proceso reúne todo lo que hay que saber de
+**transacciones**.
+
+## 13.1. El recorrido
+
+```mermaid
+sequenceDiagram
+    participant N as Navegador
+    participant C as TripulacionController
+    participant P as Proxy de Spring
+    participant S as TripulacionService
+    participant BD as H2
+
+    N->>C: POST /tripulaciones/5/fusionar (destinoId=2)
+    C->>P: fusionar(5, 2, false)
+    P->>BD: BEGIN
+    P->>S: fusionar(5, 2, false)
+    S->>BD: Realiza lecturas y acumula cambios en memoria
+
+    alt La operación termina correctamente
+        P->>BD: COMMIT
+        Note right of BD: Actualiza piratas y territorios<br/>Elimina la tripulación de origen
+        P-->>C: Número de piratas movidos
+        C-->>N: 302 a la ficha de destino
+    else Se lanza una excepción
+        P->>BD: ROLLBACK
+        P-->>C: La excepción
+        C-->>N: 302 a la ficha de origen con mensaje de error
+    end
+```
+
+## 13.2. Qué es una transacción
+
+Una **transacción** es un grupo de operaciones sobre la base de datos que se tratan como **una sola unidad
+indivisible**: o se completan **todas**, o no se hace **ninguna**.
+
+| Término | Significado |
+|---|---|
+| *Commit* | Confirmar: todos los cambios se guardan definitivamente |
+| *Rollback* | Deshacer: todos los cambios se descartan |
+
+| Sin transacción | Con transacción |
+|---|---|
+| Cada paso se confirma por separado | Los pasos se confirman todos juntos al final |
+| Si falla el paso 3, los pasos 1 y 2 **ya están hechos** | Si falla el paso 3, se deshacen también los pasos 1 y 2 |
+| La base de datos puede quedar **a medias** | La base de datos queda como estaba |
+
+Cada llamada a un repositorio ya se ejecuta en su propia transacción. El problema es que **dos llamadas
+seguidas son dos transacciones independientes**. Para que varias operaciones formen una sola se necesita una
+transacción que las **abarque**, y el sitio natural es el servicio.
+
+## 13.3. El código de la fusión
+
+```java title="services/TripulacionService.java"
+@Transactional
+public int fusionar(Long origenId, Long destinoId, boolean simularFallo) {
+    if (origenId.equals(destinoId)) {
+        throw new IllegalArgumentException("No se puede fusionar una tripulación consigo misma");
+    }
+    Tripulacion origen = buscar(origenId);
+    Tripulacion destino = buscar(destinoId);
+
+    // Paso 1: cambiar la tripulación de cada pirata. No hay ningún save.
+    List<Pirata> piratas = pirataRepo.findByTripulacionId(origenId);
+    for (Pirata pirata : piratas) {
+        pirata.setTripulacion(destino);
+    }
+
+    // Paso 2: la tripulación de destino pasa a dominar los territorios del origen
+    for (Territorio territorio : origen.getTerritorios()) {
+        destino.agregarTerritorio(territorio);
+    }
+
+    // Fallo simulado: los pasos 1 y 2 están hechos EN MEMORIA, pero nada ha llegado a la base de datos
+    if (simularFallo) {
+        throw new IllegalStateException("Fallo simulado a mitad de la fusión");
+    }
+
+    // Paso 3: borrar la tripulación de origen (y sus filas de tripulacion_territorio)
+    repo.delete(origen);
+
+    return piratas.size();
+}
+```
+
+| Paso | Qué ocurre en la base de datos (al terminar con éxito) |
+|---|---|
+| 1. Mover los piratas | Un `update pirata set tripulacion_id = ?` por cada pirata movido |
+| 2. Pasar los territorios | `insert` de las filas nuevas en `tripulacion_territorio` (las que el destino no tuviera) |
+| 3. Borrar el origen | `delete` de sus filas en `tripulacion_territorio` y de la tripulación |
+
+Hibernate ordena las sentencias al hacer *commit*: primero los `update` y los `insert`, y al final los `delete`.
+Por eso se puede borrar la tripulación de origen en el paso 3 sin romper la clave foránea: para entonces, ya
+ningún pirata la referencia.
+
+El parámetro `simularFallo` solo existe **para la demostración**: permite provocar un error en el punto exacto
+donde se ve la diferencia entre confirmar y deshacer.
+
+## 13.4. Cómo funciona `@Transactional`: un aspecto
+
+El método `fusionar` no abre ni cierra ninguna transacción. Es la anotación la que lo hace, y la hace **sin que
+el método lo sepa**. Spring envuelve el servicio en un objeto intermedio, un *proxy*, que se interpone en cada
+llamada:
+
+```mermaid
+flowchart LR
+    C[Controlador] -->|fusionar| P[Proxy de Spring]
+    P -->|1. BEGIN| P
+    P -->|2. llama al método real| S[TripulacionService]
+    S -->|3. termina o lanza excepción| P
+    P -->|4. COMMIT o ROLLBACK| P
+    P --> C
+```
+
+Esto es **programación orientada a aspectos** (la que vimos en la primera unidad). La transacción es una
+preocupación **transversal**: la necesitan muchos métodos, y no tiene que ver con la lógica de ninguno. En lugar de
+repetir `begin`, `commit` y `rollback` en cada uno, se declara aparte:
+
+| Vocabulario de AOP | En este caso |
+|---|---|
+| **Aspecto** | La gestión de transacciones |
+| **Punto de unión** | La llamada a un método del servicio |
+| **Corte** (*pointcut*) | Los métodos marcados con `@Transactional` |
+| **Consejo** (*advice*) | Abrir la transacción antes, confirmarla o deshacerla después |
+
+El resultado es un servicio sencillo, que solo contiene lógica de negocio.
+
+:::note
+Importa la anotación correcta
+Existe también un `@Transactional` en el paquete `jakarta.transaction`. Spring admite ambos, pero conviene usar
+el de `org.springframework.transaction.annotation`, que ofrece más opciones (`readOnly`, `rollbackFor`...).
+:::
+
+## 13.5. El contexto de persistencia y la detección de cambios
+
+Fíjate en el paso 1: `pirata.setTripulacion(destino)` y **ningún `save`**. Aun así, el cambio se guarda.
+
+Dentro de una transacción, las entidades que se cargan (`findById`, `findByTripulacionId`...) quedan
+**gestionadas** por Hibernate, que las vigila en una zona de memoria llamada **contexto de persistencia**. Al hacer
+*commit*, compara cada entidad con cómo la cargó y, si algo ha cambiado, genera el `UPDATE`. Es la **detección
+automática de cambios** (*dirty checking*).
+
+| Situación | Resultado |
+|---|---|
+| Entidad cargada en una transacción de **escritura** y modificada | Se guarda al hacer *commit*, aunque no se llame a `save` |
+| La misma modificación en una transacción **`readOnly`** | Se **ignora**: no hay `UPDATE` |
+| Entidad modificada **fuera** de una transacción | Solo cambia en memoria; no se guarda |
+
+`@Transactional(readOnly = true)` avisa a Hibernate de que no habrá modificaciones: es más eficiente y evita
+escrituras accidentales. Por eso los servicios van marcados como de solo lectura a nivel de clase, y solo los métodos
+que escriben llevan un `@Transactional` propio (que tiene prioridad).
+
+## 13.6. Cuándo se hace *rollback*
+
+Por defecto, solo se deshace la transacción cuando el método lanza una excepción **no comprobada**: una que hereda
+de `RuntimeException` (como `IllegalStateException` o `RecursoNoEncontradoException`) o un `Error`.
+
+| Excepción lanzada | ¿Qué ocurre con los cambios? |
+|---|---|
+| `RuntimeException` (no comprobada) | **Rollback**: se deshace todo |
+| `IOException` u otra excepción **comprobada** | **Commit**: ¡los cambios se confirman igualmente! |
+| Excepción comprobada con `@Transactional(rollbackFor = Exception.class)` | **Rollback** |
+
+```java
+@Transactional(rollbackFor = Exception.class)
+public void importar() throws IOException {
+    // ...
+}
+```
+
+Quién captura la excepción también importa. En la aplicación, el servicio **no** la captura: sale del método, el
+proxy hace el *rollback* y es el **controlador**, ya fuera de la transacción, quien la recoge para mostrar un mensaje:
+
+```java title="controllers/TripulacionController.java (extracto)"
+try {
+    int movidos = service.fusionar(id, destinoId, simularFallo);
+    flash.addFlashAttribute("mensaje", "Fusión completada: " + movidos + " pirata(s) pasan a esta tripulación");
+    return "redirect:/tripulaciones/" + destinoId;
+} catch (IllegalStateException e) {
+    // Se captura FUERA del servicio: la transacción ya se ha deshecho (rollback)
+    flash.addFlashAttribute("error", e.getMessage() + ". Se ha hecho rollback: no ha cambiado nada.");
+    return "redirect:/tripulaciones/" + id;
+}
+```
+
+Si el servicio capturara la excepción y siguiera adelante, el proxy no se enteraría de ningún error y haría
+*commit* de lo que hubiera.
+
+## 13.7. Cuándo `@Transactional` no funciona
+
+Como funciona a través del proxy, la anotación solo actúa cuando el método se llama **desde otra clase**:
+
+| Situación | Efecto |
+|---|---|
+| Un método llama a otro de **la misma clase** con `@Transactional` | La llamada no pasa por el proxy: la anotación del segundo se **ignora** |
+| El método no es `public` | No lo intercepta |
+| La clase no está gestionada por Spring (se creó con `new`) | No tiene proxy |
+| Se captura la excepción dentro del método | El proxy no ve el error y confirma |
+
+```java title="services/DemoTransaccionesService.java (extracto)"
+// Sin @Transactional: llama a otro método de this. La llamada NO pasa por el proxy
+public int llamadaInterna(Long tripulacionId) {
+    return subirRecompensaTransaccional(tripulacionId);      // la anotación de abajo se ignora
+}
+
+@Transactional
+public int subirRecompensaTransaccional(Long tripulacionId) {
+    Tripulacion tripulacion = tripulacionRepository.findById(tripulacionId).orElseThrow();
+    return pirataRepository.subirRecompensaTripulacion(tripulacion, 1L);
+}
+```
+
+Llamado **desde fuera** (por ejemplo, desde otra clase), `subirRecompensaTransaccional` funciona. Llamado a través
+de `llamadaInterna`, falla con `TransactionRequiredException`.
+
+## 13.8. `LazyInitializationException` y `open-in-view`
+
+Las relaciones `LAZY` solo se pueden cargar **mientras la transacción sigue abierta**. Cuando termina, las
+entidades quedan **separadas** (*detached*) y ya no pueden cargar nada más:
+
+```java
+Tripulacion t = tripulacionRepository.findByNombre("Marina").orElseThrow();
+System.out.println(t.getPiratas().size());       // LazyInitializationException
+```
+
+```text
+LazyInitializationException: failed to lazily initialize a collection of role: Tripulacion.piratas:
+could not initialize proxy - no Session
+```
+
+El repositorio abre y cierra su transacción dentro de `findByNombre`. Cuando llega la línea siguiente, la
+tripulación está separada y su lista de piratas no se había cargado.
+
+### Tres soluciones, las tres en la aplicación
+
+| Solución | Cómo | Dónde se usa |
+|---|---|---|
+| **Pedir los datos en la consulta** | `join fetch` o `@EntityGraph` | Ficha de un pirata (`buscarConDetalle`), lista de piratas, lista y ficha de territorios |
+| **Trabajar dentro de la transacción** | Inicializar la colección en el servicio, mientras sigue abierta | Ficha de una tripulación (`Hibernate.initialize`) |
+| **Devolver datos ya preparados** | Un DTO sin relaciones | Lista de tripulaciones (`TripulacionResumen`) |
+
+Y lo que **no** hay que hacer: poner todas las relaciones en `EAGER` (trae datos que no se necesitan y multiplica
+las consultas) ni activar `hibernate.enable_lazy_load_no_trans` (abre una conexión por cada acceso perezoso).
+
+### Por qué en las plantillas no fallaba
+
+En las páginas web, la excepción no aparece porque Spring Boot, por defecto, mantiene la sesión abierta **durante
+toda la petición**, también mientras Thymeleaf genera la página:
+
+```properties
+spring.jpa.open-in-view=true      # es el valor por defecto
+```
+
+Es cómodo, pero **oculta problemas**: las consultas se lanzan desde la plantilla sin que el servicio lo sepa
+(N+1) y mantiene una conexión ocupada hasta terminar de pintar la página. Por eso muchos proyectos lo desactivan.
+
+La aplicación incluye un perfil que lo hace:
+
+```properties title="src/main/resources/application-sinosiv.properties"
+spring.jpa.open-in-view=false
+```
+
+Con `spring.profiles.active=sinosiv`, las páginas funcionan igual **porque cada servicio devuelve ya cargado lo que
+su vista necesita**. Para ver qué falla sin esa precaución, cambia `PirataService.obtener` para que use
+`repo.findById(id)` y abre la ficha de un pirata: la plantilla lanzará `LazyInitializationException` al leer la
+tripulación o sus territorios.
+
+## 13.9. La demostración por consola
+
+El perfil `transacciones` activa `PruebasTransacciones`, que recorre las reglas de esta página y las muestra en la
+consola (con `show-sql` verás cuándo salen los `update`):
+
+| Paso | Qué muestra |
+|---|---|
+| 1 | Sin transacción, un `@Modifying` y un `deleteBy` fallan con `TransactionRequiredException` |
+| 2 | Con el servicio, el mismo cambio funciona |
+| 3 | Detección de cambios: se guarda sin `save` |
+| 4 | `readOnly = true`: el cambio se ignora |
+| 5 | `RuntimeException` hace rollback; una excepción comprobada **hace commit**; con `rollbackFor`, vuelve a hacer rollback |
+| 6 | `@Transactional` se ignora al llamar a un método de la misma clase |
+| 7 | `LazyInitializationException` fuera de la transacción, y cómo se evita dentro |
+| 8 | La fusión de tripulaciones: con fallo simulado (no cambia nada) y real |
+| 9 | Borrado con `deleteBy` dentro de la transacción del servicio |
+
+## 13.10. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| `LazyInitializationException` | Se usan datos perezosos fuera de la transacción | `join fetch`, inicializar en el servicio o DTO |
+| `TransactionRequiredException` en un `@Modifying` o `deleteBy` | Se ejecuta fuera de una transacción | Llamarlo desde un método de servicio con `@Transactional` |
+| `@Transactional` no tiene efecto | Se llama desde la misma clase, o el método no es `public` | Mover el método a otra clase, o llamarlo desde fuera |
+| No se deshacen los cambios tras una excepción | La excepción es comprobada, o se capturó dentro | `rollbackFor = Exception.class`, o dejar que la excepción salga |
+| `UnexpectedRollbackException: ... marked as rollback-only` | Un método transaccional interno falló, se capturó la excepción fuera y la transacción exterior ya estaba marcada para *rollback* | No capturar la excepción dentro de la transacción |
+| Un cambio se guarda sin llamar a `save` | Detección automática de cambios | Es el comportamiento normal |
+| Un cambio no se guarda | La transacción es `readOnly` | Añadir `@Transactional` propio al método que escribe |
+| Error de clave foránea al borrar la tripulación de origen | Quedan piratas apuntando a ella | Moverlos antes (paso 1 de la fusión) |
+
+## 13.11. Ejercicio guiado: retirar a un pirata
+
+### Enunciado
+
+En la ficha de un pirata, añade un botón **«Retirar»** que lo **borre**. Si al borrarlo su tripulación se queda
+**sin ningún pirata**, la tripulación también se borra. Las dos cosas forman **una sola transacción**. Añade una
+casilla **«Simular un fallo»** que lance una excepción al final, para comprobar que entonces no se borra nada.
+
+Mensajes: «Pirata retirado», «Pirata retirado. Su tripulación se ha disuelto» o, si se simula el fallo, un mensaje de
+error indicando que se ha hecho *rollback*.
+
+### Resultado esperado
+
+- Retirar a **Tashigi**, de la Marina (que tiene más piratas): se borra solo ella.
+- Retirar a **Foxy**, único miembro de «Piratas de Foxy»: se borran él y su tripulación, que desaparece de
+  `/tripulaciones`.
+- Retirar a Foxy con la casilla marcada: aparece el mensaje de error y **tanto Foxy como su tripulación siguen
+  existiendo**, aunque en la consola se vea el `delete` del pirata (se ejecutó, y después se deshizo).
+
+### Paso 1. Borrar al pirata
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Un método de servicio **de escritura**: necesita su propio `@Transactional`, porque la clase es `readOnly`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué hay que recordar antes de borrar?</summary>
+
+Una vez borrado, el pirata ya no sirve para saber de qué tripulación era. Guarda **antes** el identificador de su
+tripulación, leyéndolo desde el propio pirata.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@Transactional
+public boolean retirar(Long pirataId, boolean simularFallo) {
+    Pirata pirata = repo.findById(pirataId)
+            .orElseThrow(() -> new RecursoNoEncontradoException("No existe el pirata " + pirataId));
+    Long tripulacionId = pirata.getTripulacion().______();
+
+    repo.delete(pirata);
+    // ...
+}
+```
+
+</details>
+
+### Paso 2. ¿Se ha quedado vacía la tripulación?
+
+<details>
+<summary>Pista 1 · ¿Qué consulta uso?</summary>
+
+El repositorio de piratas ya cuenta los de una tripulación: `countByTripulacionId`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cuenta al pirata que acabo de borrar?</summary>
+
+No. Antes de ejecutar una consulta, Hibernate vuelca los cambios pendientes a la base de datos (el `delete` del
+pirata), así que el recuento ya no lo incluye. Todo sigue dentro de la misma transacción.
+
+</details>
+
+### Paso 3. Disolver la tripulación
+
+<details>
+<summary>Pista 1 · ¿Qué método uso?</summary>
+
+El repositorio de tripulaciones tiene `deleteById`. El método ya tiene inyectado `tripulacionRepo`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Y sus territorios?</summary>
+
+No hay que hacer nada: la tripulación es el lado propietario del muchos a muchos, y Hibernate borra sus filas de
+`tripulacion_territorio` al borrarla.
+
+</details>
+
+### Paso 4. El fallo simulado
+
+<details>
+<summary>Pista 1 · ¿Dónde lo coloco?</summary>
+
+**Después** de borrar al pirata y a la tripulación: así se ve que, aunque ya estaba «hecho» en memoria y en la
+consola, el *rollback* lo deshace todo.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué excepción?</summary>
+
+Una no comprobada, que provoca *rollback* por defecto: `IllegalStateException`.
+
+</details>
+
+### Paso 5. El controlador
+
+<details>
+<summary>Pista 1 · ¿Dónde se captura la excepción?</summary>
+
+En el **controlador**, fuera del servicio, igual que en la fusión. Nunca dentro del método transaccional.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿A dónde redirijo?</summary>
+
+Si se retiró, a la lista (`/piratas`), porque la ficha ya no existe. Si hubo fallo, a la ficha del pirata, que sigue
+existiendo.
+
+</details>
+
+### Paso 6. La plantilla
+
+<details>
+<summary>Pista 1 · ¿Qué añado a la ficha?</summary>
+
+Un formulario `POST` con la casilla y el botón, y un aviso para el mensaje de error (`th:if="${error}"`).
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="services/PirataService.java (añadir)"
+@Transactional
+public boolean retirar(Long pirataId, boolean simularFallo) {
+    Pirata pirata = repo.findById(pirataId)
+            .orElseThrow(() -> new RecursoNoEncontradoException("No existe el pirata " + pirataId));
+    Long tripulacionId = pirata.getTripulacion().getId();
+
+    // Paso 1: borrar al pirata
+    repo.delete(pirata);
+
+    // Paso 2: ¿queda alguien en la tripulación? (el recuento ya no incluye al pirata borrado)
+    boolean disuelta = false;
+    if (repo.countByTripulacionId(tripulacionId) == 0) {
+        // Paso 3: disolver la tripulación (y, por ser el lado propietario, sus filas de territorios)
+        tripulacionRepo.deleteById(tripulacionId);
+        disuelta = true;
+    }
+
+    // Fallo simulado: lanza una RuntimeException, así que se deshace TODO
+    if (simularFallo) {
+        throw new IllegalStateException("Fallo simulado después de borrar");
+    }
+    return disuelta;
+}
+```
+
+```java title="controllers/PirataController.java (añadir)"
+@PostMapping("/{id}/retirar")
+public String retirar(@PathVariable Long id,
+        @RequestParam(defaultValue = "false") boolean simularFallo,
+        RedirectAttributes flash) {
+    try {
+        boolean disuelta = pirataService.retirar(id, simularFallo);
+        flash.addFlashAttribute("mensaje",
+                disuelta ? "Pirata retirado. Su tripulación se ha disuelto" : "Pirata retirado");
+        return "redirect:/piratas";
+    } catch (IllegalStateException e) {
+        // Se captura FUERA del servicio: la transacción ya se ha deshecho
+        flash.addFlashAttribute("error", e.getMessage() + ". Se ha hecho rollback: no ha cambiado nada.");
+        return "redirect:/piratas/" + id;
+    }
+}
+```
+
+```html title="templates/piratas/detalle.html (añadir)"
+<!-- encima del article -->
+<p class="aviso aviso-error" th:if="${error}" th:text="${error}"></p>
+
+<!-- junto al botón de volver -->
+<form class="form-linea centrado" method="post" th:action="@{/piratas/{id}/retirar(id=${pirata.id})}">
+    <label class="opcion">
+        <input type="checkbox" name="simularFallo" value="true"> Simular un fallo
+    </label>
+    <button class="boton boton-sec" type="submit">Retirar</button>
+</form>
+```
+
+Por qué funciona: las tres operaciones (borrar el pirata, contar y borrar la tripulación) ocurren en **una sola
+transacción**, abierta por el proxy al entrar en `retirar`. Con `simularFallo` la `IllegalStateException` sale del
+método: el proxy la ve, hace *rollback* y relanza la excepción, que el controlador captura **ya fuera de la
+transacción**. Sin fallo, el método termina con normalidad y el proxy hace *commit*: se ejecutan a la vez el
+`delete` del pirata, el de las filas de `tripulacion_territorio` y el de la tripulación.
+
+</details>
+
+## 13.12. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| Transacción | Grupo de operaciones que se confirman (*commit*) o se deshacen (*rollback*) todas juntas |
+| `@Transactional` | Lo aplica un proxy de Spring (un aspecto): abre antes del método y confirma o deshace después |
+| Dónde va | En el servicio, que es quien conoce la operación completa; `readOnly` por defecto y escritura donde haga falta |
+| Detección de cambios | Las entidades cargadas en una transacción de escritura se guardan al hacer *commit* sin llamar a `save` |
+| `readOnly` | Ignora los cambios; más eficiente para consultas |
+| Reglas de *rollback* | `RuntimeException` deshace; una excepción comprobada confirma, salvo `rollbackFor` |
+| Cuándo no funciona | Llamada dentro de la misma clase, método no público, excepción capturada dentro |
+| Excepciones | El servicio las deja salir; el controlador las captura para informar al usuario |
+| Lazy y `open-in-view` | Los datos perezosos necesitan sesión abierta; `open-in-view` la mantiene durante la vista pero oculta problemas |
+| Tres soluciones | `join fetch`/`@EntityGraph`, trabajar dentro de la transacción o devolver un DTO |

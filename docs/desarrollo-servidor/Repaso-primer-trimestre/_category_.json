@@ -1,0 +1,8 @@
+{
+  "label": "Repaso del primer trimestre",
+  "position": 99,
+  "link": {
+    "type": "generated-index",
+    "description": "Un recorrido por cada proceso completo de la aplicación de piratas, con un ejercicio guiado en cada página."
+  }
+}

@@ -1,0 +1,459 @@
+---
+id: repaso-tripulaciones-uno-a-muchos
+title: 9. Tripulaciones, la relación uno a muchos
+sidebar_label: 9. Uno a muchos
+sidebar_position: 9
+description: El proceso completo de la relación entre tripulaciones y piratas. Lado propietario y lado inverso, @ManyToOne y @OneToMany con mappedBy, métodos auxiliares, carga perezosa y el problema de las N+1 consultas con sus soluciones, consultas que atraviesan la relación, toString y equals en entidades relacionadas. Incluye un ejercicio guiado para mostrar datos agregados en la ficha.
+---
+
+# 9. Tripulaciones: la relación uno a muchos
+
+Un pirata pertenece a **una** tripulación y una tripulación tiene **muchos** piratas. Es la relación más
+habitual entre entidades, y el proceso completo abarca desde cómo se guarda en la base de datos hasta cómo
+se muestra en la lista de tripulaciones y en la ficha de cada una.
+
+## 9.1. El modelo
+
+```mermaid
+erDiagram
+    TRIPULACION ||--o{ PIRATA : "tiene"
+    TRIPULACION {
+        bigint id PK
+        varchar nombre UK
+        varchar descripcion
+    }
+    PIRATA {
+        bigint id PK
+        varchar nombre UK
+        bigint tripulacion_id FK
+    }
+```
+
+En la base de datos solo existe **una clave foránea**: la columna `tripulacion_id` de la tabla `pirata`. En JPA,
+sin embargo, los dos extremos de la relación tienen su propia anotación:
+
+| Clase | Anotación | Se lee como | Papel |
+|---|---|---|---|
+| `Pirata` | `@ManyToOne` | Muchos piratas pertenecen a una tripulación | **Lado propietario**: tiene la clave foránea |
+| `Tripulacion` | `@OneToMany(mappedBy = "tripulacion")` | Una tripulación tiene muchos piratas | **Lado inverso**: solo es un «espejo» de lectura |
+
+## 9.2. El lado propietario: `@ManyToOne`
+
+```java title="entities/Pirata.java (extracto)"
+@ManyToOne(fetch = FetchType.LAZY)
+@JoinColumn(name = "tripulacion_id", nullable = false)
+@ToString.Exclude
+private Tripulacion tripulacion;
+```
+
+| Elemento | Qué hace |
+|---|---|
+| `@ManyToOne` | Este es el lado «muchos» de la relación |
+| `@JoinColumn(name = "tripulacion_id")` | Nombre de la columna de la clave foránea **en esta tabla** |
+| `nullable = false` | Todo pirata tiene que tener tripulación |
+| `fetch = FetchType.LAZY` | La tripulación no se carga junto con el pirata, sino cuando se usa (apartado 9.5) |
+| `@ToString.Exclude` | Evita que `toString()` recorra la relación (apartado 9.7) |
+
+Se trabaja con **objetos**, no con identificadores: para cambiar la tripulación de un pirata se le asigna otro
+objeto `Tripulacion`, y Hibernate se encarga de la columna.
+
+```java
+pirata.setTripulacion(otraTripulacion);       // Hibernate actualiza tripulacion_id
+System.out.println(pirata.getTripulacion().getNombre());
+```
+
+## 9.3. El lado inverso: `@OneToMany` y `mappedBy`
+
+```java title="entities/Tripulacion.java (extracto)"
+@OneToMany(mappedBy = "tripulacion")
+@OrderBy("recompensa DESC, nombre ASC")
+@ToString.Exclude
+private List<Pirata> piratas = new ArrayList<>();
+```
+
+| Elemento | Qué hace |
+|---|---|
+| `@OneToMany` | Este es el lado «uno»: una tripulación, muchos piratas |
+| `mappedBy = "tripulacion"` | «Esta relación ya está definida en la clase `Pirata`, en su atributo `tripulacion`; no crees nada más» |
+| `@OrderBy("recompensa DESC, nombre ASC")` | Cuando se cargue la lista, vendrá ordenada por recompensa y, a igualdad, por nombre |
+| `= new ArrayList<>()` | La lista nunca es `null` |
+
+`mappedBy` lleva el **nombre del atributo** de `Pirata`, no el de la columna.
+
+:::note
+@OneToMany sin mappedBy
+Si se escribe `@OneToMany` **sin** `mappedBy`, JPA entiende que es una relación distinta de la que ya existe con
+`@ManyToOne` y crea una **tabla intermedia** (`tripulacion_piratas`). Es un error muy habitual: si aparece una
+tabla que no esperabas, falta el `mappedBy`.
+:::
+
+### ¿Unidireccional o bidireccional?
+
+Con solo el `@ManyToOne` ya se puede ir del pirata a su tripulación. El `@OneToMany` añade ir **de la tripulación a
+sus piratas** (`tripulacion.getPiratas()`), que es lo que necesitan las pantallas de tripulaciones. Si una
+relación no hace falta en un sentido, es mejor no declararlo: cada sentido extra es algo que mantener.
+
+## 9.4. Solo cuenta el lado propietario
+
+La clave foránea la escribe el lado propietario. Añadir un pirata a la **lista** de la tripulación no guarda nada:
+
+```java
+tripulacion.getPiratas().add(pirata);      // NO basta: no se guarda ninguna relación
+pirata.setTripulacion(tripulacion);        // esto es lo que escribe tripulacion_id
+```
+
+Para que los dos lados estén siempre de acuerdo se escriben métodos auxiliares en la entidad:
+
+```java title="entities/Tripulacion.java (extracto)"
+public void agregarPirata(Pirata pirata) {
+    piratas.add(pirata);
+    pirata.setTripulacion(this);
+}
+
+public void quitarPirata(Pirata pirata) {
+    piratas.remove(pirata);
+    pirata.setTripulacion(null);
+}
+```
+
+| Operación | Efecto en la base de datos |
+|---|---|
+| `tripulacion.getPiratas().add(p)` | Ninguno |
+| `p.setTripulacion(t)` | Se guarda `tripulacion_id` (al terminar la transacción) |
+| `t.agregarPirata(p)` | Se guarda `tripulacion_id` **y** la lista en memoria queda coherente |
+
+## 9.5. Cómo se cargan los datos: `LAZY` y el problema N+1
+
+Con `LAZY`, la tripulación de un pirata y los piratas de una tripulación **no se cargan** hasta que alguien los
+usa. Es lo recomendable, pero hay que saber qué ocurre en cada pantalla:
+
+```mermaid
+flowchart TD
+    A[Pantalla que muestra datos relacionados] --> B{¿Cómo se cargan?}
+    B -->|Sin hacer nada| C[Una consulta extra por cada elemento: problema N+1]
+    B -->|join fetch o EntityGraph| D[Una sola consulta con join]
+    B -->|DTO con recuentos| E[Una sola consulta, sin entidades]
+    B -->|Hibernate.initialize en el servicio| F[Una consulta por colección, dentro de la transacción]
+```
+
+### El problema N+1
+
+Si el listado de tripulaciones mostrara el número de piratas y de territorios leyendo las colecciones:
+
+```html
+<tr th:each="t : ${tripulaciones}">
+    <td th:text="${t.nombre}">Tripulación</td>
+    <td th:text="${#lists.size(t.piratas)}">0</td>
+    <td th:text="${t.territorios.size()}">0</td>
+</tr>
+```
+
+con 48 tripulaciones se lanzarían **1 + 48 + 48 = 97 consultas**: una para las tripulaciones y dos más por cada
+una (sus piratas y sus territorios). Es el llamado **problema de las N+1 consultas**, y es la causa más
+frecuente de aplicaciones lentas con JPA.
+
+### Las soluciones que usa la aplicación
+
+| Pantalla | Solución | Código |
+|---|---|---|
+| Lista de piratas (muestra la tripulación y la fruta de cada uno) | `@EntityGraph`: pide las relaciones en la misma consulta | `@EntityGraph(attributePaths = { "tripulacion", "fruta" })` en `filtrar` |
+| Ficha de un pirata | `join fetch` en una consulta | `buscarConDetalle` (página 6) |
+| **Lista de tripulaciones** | **DTO con los recuentos ya calculados** | `TripulacionResumen` |
+| **Ficha de una tripulación** | **Inicializar las colecciones dentro de la transacción** | `Hibernate.initialize` |
+
+```java title="repositories/TripulacionRepository.java"
+@Query("""
+        select new com.serra.piratas.dto.TripulacionResumen(
+                t.id, t.nombre, t.descripcion, size(t.piratas), size(t.territorios))
+        from Tripulacion t
+        order by t.nombre
+        """)
+List<TripulacionResumen> listarResumen();
+```
+
+```java title="dto/TripulacionResumen.java"
+public record TripulacionResumen(Long id, String nombre, String descripcion,
+        Integer piratas, Integer territorios) {
+}
+```
+
+`size(t.piratas)` cuenta los elementos de la colección **en la propia consulta**. El resultado es una sola
+sentencia SQL para todo el listado y un objeto sencillo (un `record`) que no tiene relaciones: no puede provocar
+cargas perezosas. En la plantilla, los componentes de un `record` se leen con paréntesis: `${t.piratas()}`.
+
+```java title="services/TripulacionService.java"
+public Tripulacion obtenerConDetalle(Long id) {
+    Tripulacion tripulacion = buscar(id);
+    Hibernate.initialize(tripulacion.getPiratas());
+    Hibernate.initialize(tripulacion.getTerritorios());
+    return tripulacion;
+}
+```
+
+En la ficha sí se necesitan las entidades (se muestra la lista de piratas), así que el servicio **fuerza la
+carga** de las dos colecciones mientras la transacción sigue abierta. Después la entidad queda separada, pero lo
+que ya está cargado se puede seguir leyendo desde la plantilla.
+
+:::note
+Por qué no `join fetch` de las dos colecciones
+Hay otro motivo para no pedirlas ambas en una única consulta: unir dos colecciones multiplica las filas (cada
+pirata aparecería repetido por cada territorio) y, si las dos son listas, Hibernate lanza
+`MultipleBagFetchException`. Una consulta por colección es más sencilla y suficiente.
+:::
+
+## 9.6. Consultas que atraviesan la relación
+
+El repositorio de piratas muestra cómo se **navega** por la relación en una consulta:
+
+```java title="repositories/PirataRepository.java (extracto)"
+// Derivadas: el nombre del método recorre los atributos
+List<Pirata> findByTripulacionNombre(String nombre);      // p.tripulacion.nombre
+List<Pirata> findByTripulacionId(Long tripulacionId);     // usa la clave foránea, sin join
+long countByTripulacionId(Long tripulacionId);
+
+// JPQL: navegar con el punto, o enlazar con join sobre el ATRIBUTO
+@Query("select p from Pirata p where p.tripulacion.nombre = :nombre order by p.nombre")
+List<Pirata> buscarPorNombreDeTripulacion(@Param("nombre") String nombre);
+
+@Query("""
+        select p from Pirata p
+        join p.tripulacion t
+        where t.nombre = :nombre and p.recompensa >= :recompensa
+        """)
+List<Pirata> buscarMayoresDeUnaTripulacion(@Param("nombre") String nombre,
+        @Param("recompensa") Long recompensa);
+```
+
+| Forma | Cuándo conviene |
+|---|---|
+| `findByTripulacionId(id)` | Cuando se tiene el identificador: usa la columna `tripulacion_id`, sin unir tablas |
+| `findByTripulacionNombre(nombre)` | Cuando se filtra por un atributo de la tripulación: une las dos tablas |
+| `join p.tripulacion t` | Para varias condiciones sobre la relación. El `join` se escribe sobre el **atributo** y sin `on` |
+
+Ordenar por la tripulación también atraviesa la relación: el selector de orden de la lista de piratas convierte
+«tripulacion» en `tripulacion.nombre`, y no en `tripulacion`, que ordenaría por el identificador.
+
+## 9.7. `toString` y `equals` en entidades relacionadas
+
+En una relación bidireccional, cada lado apunta al otro. Con `@Data`, Lombok genera `toString`, `equals` y
+`hashCode` usando **todos** los atributos, y eso rompe la aplicación:
+
+| Método | Problema con `@Data` por defecto | Solución en la aplicación |
+|---|---|---|
+| `toString` | `Tripulacion.toString()` llama a `Pirata.toString()`, que llama a `Tripulacion.toString()`... hasta un `StackOverflowError`. Además dispara la carga de colecciones enteras | `@ToString.Exclude` en las relaciones |
+| `equals` / `hashCode` | Comparan también las relaciones: más bucles y cargas perezosas | `@EqualsAndHashCode(onlyExplicitlyIncluded = true)` y `@EqualsAndHashCode.Include` solo en el `nombre` |
+
+```java
+@EqualsAndHashCode(onlyExplicitlyIncluded = true)
+public class Tripulacion {
+    // ...
+    @EqualsAndHashCode.Include
+    private String nombre;     // clave natural: única y no cambia
+}
+```
+
+La **clave natural** es un atributo que identifica a la entidad, es único y no cambia. Basar `equals` en el `id`
+no funciona bien: un objeto nuevo tiene el `id` a `null` hasta que se guarda.
+
+## 9.8. Borrar y `cascade`
+
+La relación **no usa `cascade`**: guardar o borrar una tripulación no guarda ni borra a sus piratas. Es
+deliberado: un pirata existe por sí solo y no debe desaparecer sin que nadie lo decida. La consecuencia es que
+intentar borrar una tripulación que todavía tiene piratas **falla** (violación de la clave foránea). Antes hay que
+decidir qué se hace con ellos; en la página 13 se resuelve moviéndolos a otra tripulación.
+
+## 9.9. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| `object references an unsaved transient instance` | Se asigna a un pirata una tripulación que no se ha guardado | Guardar la tripulación antes |
+| `not-null property references a null or transient value` | Se guarda un pirata sin tripulación | Asignarla antes de guardar |
+| Aparece una tabla `tripulacion_piratas` | Falta `mappedBy` en el `@OneToMany` | Añadir `mappedBy = "tripulacion"` |
+| `tripulacion.getPiratas()` no contiene al pirata recién guardado | Solo se asignó un lado | Usar `agregarPirata` o `setTripulacion` |
+| `LazyInitializationException` | Se lee una colección `LAZY` fuera de la transacción | `join fetch`, `Hibernate.initialize` o un DTO |
+| La pantalla va lenta y la consola se llena de `select` | Problema N+1 | Cargar las relaciones en la consulta |
+| `StackOverflowError` al imprimir una entidad | `toString` recorre una relación bidireccional | `@ToString.Exclude` |
+| Violación de clave foránea al borrar una tripulación | Todavía tiene piratas | Moverlos o borrarlos antes |
+
+## 9.10. Ejercicio guiado: recompensa total y pirata más buscado
+
+### Enunciado
+
+En la ficha de una tripulación (`/tripulaciones/{id}`), bajo el nombre, añade una línea con la **recompensa total**
+de sus piratas y el **pirata más buscado** (con enlace a su ficha). Si la tripulación no tiene piratas, la
+recompensa total es 0 y no se muestra pirata más buscado. Los dos datos deben obtenerse con **consultas**, no
+sumando en la plantilla.
+
+### Resultado esperado
+
+Para los Sombrero de Paja aparece algo como «Recompensa total: 1.723.000.100 ฿ · Más buscado: Monkey D. Luffy».
+
+### Paso 1. La suma en el repositorio
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Una consulta `@Query` con la función de agregado `SUM`, filtrando los piratas de una tripulación **por su
+identificador**.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Y si no hay piratas?</summary>
+
+`SUM` devuelve `null` cuando no hay filas. La función `COALESCE(valor, otro)` devuelve el primer valor que no
+sea `null`. Ya la usa `sumaTotalRecompensas`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@Query("select coalesce(sum(p.recompensa), 0L) from Pirata p where p.tripulacion.______ = :id")
+Long sumaPorTripulacionId(@Param("id") Long id);
+```
+
+</details>
+
+### Paso 2. El más buscado
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Una consulta derivada que devuelva **uno** solo, el primero según un orden.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué palabras clave?</summary>
+
+`findFirstBy` para quedarse con el primero, el atributo de la relación (`TripulacionId`), y `OrderBy` con el
+atributo y el sentido. Como puede no haber piratas, devuelve un `Optional`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+Optional<Pirata> findFirstByTripulacionIdOrderBy__________Desc(Long tripulacionId);
+```
+
+</details>
+
+### Paso 3. El servicio
+
+<details>
+<summary>Pista 1 · ¿Dónde van los métodos?</summary>
+
+En `TripulacionService`, que ya recibe el repositorio de piratas. Son dos métodos de lectura, sin anotaciones
+(el servicio es `readOnly` a nivel de clase).
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué devuelven?</summary>
+
+Uno devuelve el `Long` de la suma y el otro el `Optional<Pirata>`.
+
+</details>
+
+### Paso 4. El controlador
+
+<details>
+<summary>Pista 1 · ¿Qué debo cambiar?</summary>
+
+El método `detalle` de `TripulacionController`: añadir al `Model` los dos datos nuevos.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo trato el `Optional`?</summary>
+
+La plantilla preguntará si hay pirata más buscado. Convierte el `Optional` en un valor o `null` con
+`orElse(null)`.
+
+</details>
+
+### Paso 5. La plantilla
+
+<details>
+<summary>Pista 1 · ¿Dónde se coloca?</summary>
+
+Debajo del subtítulo con la descripción, dentro de `tripulaciones/detalle.html`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo doy formato al número?</summary>
+
+Con `#numbers.formatInteger(valor, 1, 'POINT')`, como en la lista de piratas.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="repositories/PirataRepository.java (añadir)"
+@Query("select coalesce(sum(p.recompensa), 0L) from Pirata p where p.tripulacion.id = :id")
+Long sumaPorTripulacionId(@Param("id") Long id);
+
+Optional<Pirata> findFirstByTripulacionIdOrderByRecompensaDesc(Long tripulacionId);
+```
+
+```java title="services/TripulacionService.java (añadir)"
+public Long recompensaTotal(Long tripulacionId) {
+    return pirataRepo.sumaPorTripulacionId(tripulacionId);
+}
+
+public Optional<Pirata> masBuscado(Long tripulacionId) {
+    return pirataRepo.findFirstByTripulacionIdOrderByRecompensaDesc(tripulacionId);
+}
+```
+
+```java title="controllers/TripulacionController.java (en el método detalle, añadir)"
+model.addAttribute("recompensaTotal", service.recompensaTotal(id));
+model.addAttribute("masBuscado", service.masBuscado(id).orElse(null));
+```
+
+```html title="templates/tripulaciones/detalle.html (debajo del subtítulo)"
+<p class="subtitulo">
+    Recompensa total:
+    <strong th:text="${#numbers.formatInteger(recompensaTotal, 1, 'POINT')} + ' ฿'">0 ฿</strong>
+    <span th:if="${masBuscado != null}">
+        · Más buscado:
+        <a th:href="@{/piratas/{id}(id=${masBuscado.id})}" th:text="${masBuscado.nombre}">Monkey D. Luffy</a>
+    </span>
+</p>
+```
+
+El import nuevo en `TripulacionService` es `java.util.Optional`.
+
+Por qué funciona: `sumaPorTripulacionId` usa `p.tripulacion.id`, que es la clave foránea, así que la consulta
+no necesita unir tablas; con `coalesce` una tripulación vacía da 0. `findFirstByTripulacionIdOrderByRecompensaDesc`
+se interpreta como «el primer pirata con ese `tripulacion.id`, ordenado por recompensa descendente».
+
+:::note
+La lista ya viene ordenada
+`tripulacion.piratas` está anotada con `@OrderBy("recompensa DESC")`, de modo que `piratas[0]` también sería el
+más buscado. Aquí se usa una consulta para practicar cómo se navega por la relación y porque así no se depende
+de que alguien cambie la anotación.
+:::
+
+</details>
+
+## 9.11. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| Lado propietario | `@ManyToOne` y `@JoinColumn` en `Pirata`: tiene la clave foránea y es el que se guarda |
+| Lado inverso | `@OneToMany(mappedBy = "tripulacion")` en `Tripulacion`: solo permite navegar |
+| Métodos auxiliares | `agregarPirata` y `quitarPirata` mantienen coherentes los dos lados |
+| `LAZY` | Las relaciones se cargan al usarlas; fuera de la transacción provoca `LazyInitializationException` |
+| N+1 | Una consulta por elemento al leer una relación en un bucle; se evita con `@EntityGraph`, `join fetch`, DTO o inicializando en el servicio |
+| Consultas | `findByTripulacionNombre`, `p.tripulacion.nombre` y `join p.tripulacion t` atraviesan la relación |
+| Lombok y relaciones | `@ToString.Exclude` y `equals`/`hashCode` por clave natural evitan bucles |
+| Sin `cascade` | Borrar una tripulación con piratas falla: hay que decidir antes qué se hace con ellos |

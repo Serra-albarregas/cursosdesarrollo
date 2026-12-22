@@ -1,0 +1,417 @@
+---
+id: repaso-filtrar-ordenar
+title: 4. Filtrar y ordenar
+sidebar_label: 4. Filtrar y ordenar
+sidebar_position: 4
+description: El proceso de buscar piratas con un formulario GET. Parámetros de la URL con @RequestParam, normalización de lo que llega del usuario, consulta JPQL con filtros opcionales, orden con Sort y lista blanca de campos, y cómo mantener el estado del formulario. Incluye un ejercicio guiado para añadir un filtro nuevo.
+---
+
+# 4. Filtrar y ordenar
+
+La lista de carteles no muestra siempre lo mismo: se puede buscar por nombre, elegir una tripulación, exigir una
+recompensa mínima y cambiar el orden. Es un proceso completo, con su formulario, su controlador y su consulta,
+y tiene una particularidad: **todo lo que llega es opcional** y **nada de lo que llega es de fiar**.
+
+## 4.1. El formulario de búsqueda
+
+```html title="templates/piratas/lista.html (extracto)"
+<form class="filtros" method="get" th:action="@{/piratas}">
+    <label>Nombre
+        <input type="text" name="nombre" th:value="${nombre}" placeholder="Luffy…">
+    </label>
+    <label>Tripulación
+        <select name="tripulacionId">
+            <option value="">Todas</option>
+            <option th:each="t : ${tripulaciones}" th:value="${t.id}" th:text="${t.nombre}"
+                    th:selected="${t.id == tripulacionId}"></option>
+        </select>
+    </label>
+    <label>Recompensa mínima (฿)
+        <input type="number" name="recompensaMin" min="0" step="1000" th:value="${recompensaMin}">
+    </label>
+    <!-- ... orden, sentido y tamaño de página ... -->
+    <button class="boton" type="submit">Buscar</button>
+</form>
+```
+
+El formulario usa `method="get"`. Al enviarlo, el navegador añade los campos a la dirección como **cadena de
+consulta** (*query string*):
+
+```text
+GET /piratas?nombre=lu&tripulacionId=1&recompensaMin=100000000&orden=nombre&dir=asc&size=8
+```
+
+| Parte | Qué es |
+|---|---|
+| `?` | Separa la ruta de los parámetros |
+| `nombre=lu` | Pareja nombre y valor; el nombre es el atributo `name` del campo |
+| `&` | Separa un parámetro del siguiente |
+
+| Método | Cuándo usarlo |
+|---|---|
+| **GET** | Para **consultar**: no modifica nada, y la dirección se puede guardar, compartir y recargar |
+| **POST** | Para **modificar** datos (dar de alta, borrar...): los datos viajan en el cuerpo (página 7) |
+
+Una búsqueda es una consulta, por eso es un `GET`: el resultado tiene su propia dirección.
+
+## 4.2. Recibir los parámetros: `@RequestParam`
+
+```java title="controllers/PirataController.java (extracto)"
+@GetMapping
+public String listar(@RequestParam(required = false) String nombre,
+        @RequestParam(required = false) Long tripulacionId,
+        @RequestParam(required = false) Long recompensaMin,
+        @RequestParam(defaultValue = "recompensa") String orden,
+        @RequestParam(defaultValue = "desc") String dir,
+        @RequestParam(defaultValue = "4") int size,
+        @RequestParam(defaultValue = "0") int page,
+        Model model) {
+    // ...
+}
+```
+
+| Atributo | Efecto |
+|---|---|
+| `@RequestParam` sin más | El parámetro es **obligatorio**: si falta, Spring responde con un 400 |
+| `required = false` | El parámetro es opcional: si falta, llega `null` |
+| `defaultValue = "4"` | Si falta (o llega vacío), se usa ese valor. Implica `required = false` |
+
+Spring **convierte los tipos** por ti: el parámetro llega como texto y se transforma en `Long` o `int`.
+
+| Caso | Resultado |
+|---|---|
+| `recompensaMin=1000` | El parámetro vale `1000` |
+| `recompensaMin=` (campo vacío) | Para `Long`, llega `null` |
+| `nombre=` (campo vacío) | Para `String`, llega la cadena vacía `""` (**no** `null`) |
+| `recompensaMin=abc` | No se puede convertir: Spring responde con un **400 Bad Request** |
+
+## 4.3. No fiarse de lo que llega
+
+Cualquiera puede escribir lo que quiera en la dirección. Por eso el controlador **normaliza** los valores antes
+de usarlos:
+
+```java
+// 1. Normalizar: nunca nos fiamos de lo que llega por la URL
+nombre = vacio(nombre) ? null : nombre.trim();
+String campo = CAMPOS_ORDEN.containsKey(orden) ? orden : "recompensa";
+Sort.Direction direccion = "asc".equalsIgnoreCase(dir) ? Sort.Direction.ASC : Sort.Direction.DESC;
+size = TAMANOS.contains(size) ? size : TAMANOS.get(0);
+page = Math.max(page, 0);
+```
+
+| Línea | Problema que evita |
+|---|---|
+| `nombre` vacío pasa a `null` | Un campo vacío del formulario llega como `""`, y la consulta lo trataría como un filtro real |
+| `CAMPOS_ORDEN` | Evita ordenar por un atributo que no existe (`?orden=hola`): pasado directamente a `Sort`, provocaría un error 500 |
+| `dir` | Cualquier valor distinto de `asc` se trata como `desc` |
+| `size` | Evita pedir `size=1000000` y traer toda la tabla de golpe |
+| `page` | Evita un número de página negativo |
+
+La **lista blanca** de campos de orden es la pieza clave:
+
+```java
+private static final Map<String, String> CAMPOS_ORDEN = Map.of(
+        "recompensa", "recompensa",
+        "nombre", "nombre",
+        "tripulacion", "tripulacion.nombre");
+```
+
+La clave es lo que llega por la URL y el valor es la propiedad real por la que se ordena. Así, el usuario nunca
+decide el nombre de un atributo de la entidad: solo elige entre tres opciones permitidas. Además, ordenar por
+«tripulación» significa ordenar por el nombre de la tripulación (`tripulacion.nombre`), no por su identificador.
+
+## 4.4. La consulta con filtros opcionales
+
+Con tres filtros opcionales hay ocho combinaciones posibles (ninguno, solo nombre, nombre y tripulación...).
+Escribir un método derivado para cada una sería absurdo. La solución es una **única consulta** en la que cada
+condición se anula si su parámetro es `null`:
+
+```java title="repositories/PirataRepository.java"
+@EntityGraph(attributePaths = { "tripulacion", "fruta" })
+@Query("""
+        SELECT p FROM Pirata p
+        WHERE (:nombre IS NULL OR LOWER(p.nombre) LIKE LOWER(CONCAT('%', :nombre, '%')))
+                AND (:tripulacionId IS NULL OR p.tripulacion.id = :tripulacionId)
+                AND (:recompensaMin IS NULL OR p.recompensa >= :recompensaMin)
+        """)
+Page<Pirata> filtrar(@Param("nombre") String nombre,
+                @Param("tripulacionId") Long tripulacionId,
+                @Param("recompensaMin") Long recompensaMin,
+                Pageable pageable);
+```
+
+| Fragmento | Significado |
+|---|---|
+| `:nombre IS NULL OR ...` | Si no se envió nombre, la condición es verdadera y no filtra nada |
+| `LOWER(...) LIKE LOWER(CONCAT('%', :nombre, '%'))` | Busca el texto en cualquier parte del nombre, sin distinguir mayúsculas |
+| `p.tripulacion.id = :tripulacionId` | Compara con la clave foránea; no necesita unir con la tabla `tripulacion` |
+| `:recompensaMin IS NULL OR p.recompensa >= ...` | Filtro de recompensa mínima, también opcional |
+| `@Param("nombre")` | Enlaza el parámetro de la consulta con el del método |
+
+En la consola, el SQL tiene esta forma (con los valores como `?`):
+
+```sql
+where (? is null or lower(p1_0.nombre) like lower(('%'||?||'%')))
+  and (? is null or p1_0.tripulacion_id = ?)
+  and (? is null or p1_0.recompensa >= ?)
+order by p1_0.recompensa desc, p1_0.id
+```
+
+:::note
+Un patrón que depende de la base de datos
+Comprobar `:parametro IS NULL` funciona bien con H2 y MySQL. En PostgreSQL, un parámetro de texto que llega
+a `null` puede necesitar una conversión de tipo explícita. Si algún día se cambia de base de datos, es lo
+primero que hay que revisar.
+:::
+
+## 4.5. El orden
+
+```java
+// 2. Orden estable: desempate por id para que no se repitan ni se salten filas entre páginas
+Sort sort = Sort.by(direccion, CAMPOS_ORDEN.get(campo)).and(Sort.by(Sort.Direction.ASC, "id"));
+```
+
+`Sort.by(direccion, "recompensa")` equivale a `ORDER BY recompensa DESC`. Con `.and(...)` se añade un segundo
+criterio: si dos piratas tienen la misma recompensa, se desempatan por `id`. Sin ese segundo criterio, el orden
+entre empatados no está garantizado y al cambiar de página podrían repetirse o saltarse filas (se retoma en la
+página 5).
+
+## 4.6. Mantener el estado del formulario
+
+Después de buscar, el formulario debe seguir mostrando lo que el usuario escribió. Para eso el controlador
+devuelve en el `Model` los mismos valores que recibió, y la plantilla los usa para rellenar cada campo:
+
+```java
+model.addAttribute("nombre", nombre);
+model.addAttribute("tripulacionId", tripulacionId);
+model.addAttribute("recompensaMin", recompensaMin);
+model.addAttribute("orden", campo);
+```
+
+| Campo | Cómo se rellena |
+|---|---|
+| Texto o número | `th:value="${nombre}"` |
+| Opción de un desplegable | `th:selected="${t.id == tripulacionId}"` en cada `<option>` |
+| Desplegable de valores fijos | `th:selected="${orden == 'nombre'}"` |
+
+Si un valor es `null`, `th:value` no escribe el atributo y el campo queda vacío.
+
+## 4.7. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| El filtro por nombre no encuentra nada aunque exista | El texto vacío llega como `""` y no se convirtió en `null` | Normalizar con `vacio(nombre) ? null : nombre.trim()` |
+| `PropertyReferenceException: No property '...' found for type 'Pirata'` | Se ordena por un nombre que llega directamente de la URL | Usar la lista blanca `CAMPOS_ORDEN` |
+| 400 Bad Request al enviar el formulario | Un valor no se puede convertir (`recompensaMin=abc`) | Usar un campo `type="number"` y validar en el servidor |
+| Al buscar, el formulario se vacía | No se devuelven al `Model` los valores recibidos | Añadir los atributos y usar `th:value`/`th:selected` |
+| Error al arrancar: `Using named parameters for method ... but parameter ... not found in annotated query` | El nombre de `@Param` no coincide con el de la consulta (`:conFruta`) | Usar exactamente el mismo nombre |
+| El filtro se pierde al cambiar de página | Los enlaces de paginación no incluyen los filtros | Construir los enlaces con todos los parámetros (página 5) |
+
+## 4.8. Ejercicio guiado: filtrar solo los piratas con fruta
+
+### Enunciado
+
+Añade a la lista un filtro **«Solo con fruta del diablo»**: una casilla que, si está marcada, muestra únicamente
+los piratas que tienen fruta. La casilla debe mantenerse marcada al buscar y al cambiar de página.
+
+### Resultado esperado
+
+Con la casilla marcada, la URL incluye `conFruta=true` y la lista solo contiene piratas que muestran la
+insignia de la fruta (Paramecia, Zoan, Logia...). Los enlaces de la paginación conservan el filtro.
+
+### Paso 1. La condición en la consulta
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Otro filtro opcional en la consulta `filtrar`, con el mismo patrón que los demás: una condición que se
+«apaga» cuando el filtro no está activo.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo se apaga la condición?</summary>
+
+Un `boolean` (no un `Boolean`) nunca es `null`: o es `true` o es `false`. La condición debe ser verdadera
+cuando el filtro está desactivado, y exigir que el pirata tenga fruta cuando está activado. Un pirata tiene
+fruta cuando su atributo `fruta` **no es nulo**.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+AND (:conFruta = false OR p.______ IS NOT NULL)
+```
+
+y un parámetro más en el método: `@Param("conFruta") boolean conFruta`.
+
+</details>
+
+### Paso 2. Pasar el valor por el servicio
+
+<details>
+<summary>Pista 1 · ¿Qué debo cambiar?</summary>
+
+El método `filtrar` del servicio llama dos veces al repositorio (la segunda, para corregir una página que no
+existe). Hay que añadir el parámetro nuevo en la firma y en **las dos** llamadas.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿En qué posición va el parámetro?</summary>
+
+Colócalo después de `recompensaMin` y antes de `pageable`. Así `Pageable` sigue siendo el último, como siempre.
+
+</details>
+
+### Paso 3. Recibirlo en el controlador
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Un `@RequestParam` nuevo. Una casilla **sin marcar no envía nada**, así que el parámetro debe tener valor por
+defecto.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué hay que añadir además?</summary>
+
+Dos cosas más: incluir `conFruta` en la URL base de la paginación (solo cuando esté activo) y devolverlo en el
+`Model` para que la plantilla pueda marcar la casilla.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@RequestParam(defaultValue = "______") boolean conFruta,
+```
+
+```java
+if (conFruta)
+    uri.queryParam("conFruta", true);
+```
+
+</details>
+
+### Paso 4. La casilla en la plantilla
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Un `<input type="checkbox">` dentro del formulario, con el mismo `name` que el parámetro.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo se mantiene marcada?</summary>
+
+Con `th:checked`, que añade el atributo `checked` solo si la expresión es verdadera.
+
+</details>
+
+### Paso 5. Corregir lo que deja de compilar
+
+<details>
+<summary>Pista 1 · ¿Qué se rompe?</summary>
+
+Cambiar la firma de `filtrar` rompe a **todos** los que la llaman. El compilador te lo señalará: además del
+servicio, hay una llamada directa al repositorio en `Pruebas.java`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué valor pongo?</summary>
+
+El que no cambia el comportamiento anterior: sin filtro de fruta.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="repositories/PirataRepository.java"
+@EntityGraph(attributePaths = { "tripulacion", "fruta" })
+@Query("""
+        SELECT p FROM Pirata p
+        WHERE (:nombre IS NULL OR LOWER(p.nombre) LIKE LOWER(CONCAT('%', :nombre, '%')))
+                AND (:tripulacionId IS NULL OR p.tripulacion.id = :tripulacionId)
+                AND (:recompensaMin IS NULL OR p.recompensa >= :recompensaMin)
+                AND (:conFruta = false OR p.fruta IS NOT NULL)
+        """)
+Page<Pirata> filtrar(@Param("nombre") String nombre,
+                @Param("tripulacionId") Long tripulacionId,
+                @Param("recompensaMin") Long recompensaMin,
+                @Param("conFruta") boolean conFruta,
+                Pageable pageable);
+```
+
+```java title="services/PirataService.java"
+public Page<Pirata> filtrar(String nombre, Long tripulacionId, Long recompensaMin,
+        boolean conFruta, Pageable pageable) {
+    Page<Pirata> pagina = repo.filtrar(nombre, tripulacionId, recompensaMin, conFruta, pageable);
+
+    // Si piden una página que ya no existe (p. ej. al filtrar desde la página 3), devolvemos la última
+    if (pagina.getTotalPages() > 0 && pageable.getPageNumber() >= pagina.getTotalPages()) {
+        pagina = repo.filtrar(nombre, tripulacionId, recompensaMin, conFruta,
+                pageable.withPage(pagina.getTotalPages() - 1));
+    }
+    return pagina;
+}
+```
+
+```java title="controllers/PirataController.java (cambios en listar)"
+// nuevo parámetro, junto a los demás @RequestParam
+@RequestParam(defaultValue = "false") boolean conFruta,
+
+// al pedir la página al servicio
+Page<Pirata> pagina = pirataService.filtrar(nombre, tripulacionId, recompensaMin, conFruta,
+        PageRequest.of(page, size, sort));
+
+// al construir la URL base de la paginación
+if (conFruta)
+    uri.queryParam("conFruta", true);
+
+// al rellenar el modelo
+model.addAttribute("conFruta", conFruta);
+```
+
+```html title="templates/piratas/lista.html (dentro del formulario)"
+<label>
+    <input type="checkbox" name="conFruta" value="true" th:checked="${conFruta}">
+    Solo con fruta del diablo
+</label>
+```
+
+```java title="Pruebas.java"
+pirataRepository
+        .filtrar(null, 1L, null, false,
+                PageRequest.of(0, 5, Sort.by("recompensa").ascending()
+                .and(Sort.by("nombre").descending())))
+        .forEach(System.out::println);
+```
+
+Por qué funciona: con la casilla sin marcar, el navegador no envía `conFruta`; el valor por defecto es `false` y
+la condición `:conFruta = false` es verdadera para todas las filas. Con la casilla marcada llega
+`conFruta=true`, esa condición pasa a ser falsa y solo quedan los piratas con `p.fruta IS NOT NULL`.
+
+</details>
+
+## 4.9. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| `GET` con formulario | Para buscar: los datos van en la dirección y el resultado se puede compartir |
+| `@RequestParam` | `required = false` hace opcional el parámetro; `defaultValue` da un valor cuando falta |
+| Conversión de tipos | Spring convierte el texto al tipo del parámetro; si no puede, responde 400 |
+| Normalizar | Un campo vacío llega como `""`; hay que convertirlo y validar lo demás |
+| Lista blanca | El usuario elige entre opciones permitidas, nunca el nombre de un atributo |
+| Filtro opcional | `:param IS NULL OR condición`: una sola consulta para todas las combinaciones |
+| `Sort` | `Sort.by(...)` ordena; el segundo criterio (`id`) hace el orden estable |
+| Estado del formulario | Se devuelven al `Model` los valores recibidos y se pintan con `th:value`, `th:selected`, `th:checked` |

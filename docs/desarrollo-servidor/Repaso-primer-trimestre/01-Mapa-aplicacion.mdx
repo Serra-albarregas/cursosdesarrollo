@@ -1,0 +1,380 @@
+---
+id: repaso-mapa-aplicacion
+title: 1. Mapa de la aplicación
+sidebar_label: 1. Mapa de la aplicación
+sidebar_position: 1
+description: Visión de conjunto de la aplicación de piratas antes de repasar cada proceso. Estructura de paquetes, capas y cómo se comunican, inyección de dependencias, modelo de datos, tabla de rutas y perfiles de demostración. Incluye un ejercicio guiado para rastrear una petición de principio a fin.
+---
+
+# 1. Mapa de la aplicación
+
+Durante el trimestre hemos construido, paso a paso, una única aplicación: los carteles de «Se busca» del
+mundo de *One Piece*. Esta serie de páginas recorre **cada proceso completo** de esa aplicación (arrancarla,
+listar, filtrar, paginar, ver una ficha, dar de alta, relacionar entidades, hacer operaciones con
+transacciones) y termina cada uno con un ejercicio guiado.
+
+Antes de entrar en los procesos conviene tener el **mapa completo**: dónde está cada pieza, quién habla con
+quién y qué ruta lleva a qué código. Eso es lo que resuelve esta página.
+
+## 1.1. Qué hace la aplicación
+
+| Pantalla | Qué permite |
+|---|---|
+| **Carteles** (`/piratas`) | Ver los piratas como carteles de «Se busca», con filtros, orden y paginación |
+| **Ficha de un pirata** (`/piratas/{id}`) | Ver sus datos, su tripulación, los territorios de su tripulación y su fruta del diablo |
+| **Nuevo pirata** (`/piratas/nuevo`) | Dar de alta un pirata con un formulario validado |
+| **Tripulaciones** (`/tripulaciones`) | Listar las tripulaciones, ver sus miembros y territorios, subir la recompensa de todos sus piratas y fusionar dos tripulaciones |
+| **Territorios** (`/territorios`) | Ver qué tripulaciones dominan cada territorio |
+
+## 1.2. Estructura del proyecto
+
+```text
+src/main
+├── java/com/serra/piratas
+│   ├── PiratasApplication.java          ← punto de entrada
+│   ├── controllers/                     ← reciben las peticiones web
+│   │   ├── PirataController.java
+│   │   ├── TripulacionController.java
+│   │   └── TerritorioController.java
+│   ├── services/                        ← lógica de negocio y transacciones
+│   │   ├── PirataService.java
+│   │   ├── TripulacionService.java
+│   │   ├── TerritorioService.java
+│   │   └── FrutaDelDiabloService.java
+│   ├── repositories/                    ← acceso a la base de datos
+│   ├── entities/                        ← clases mapeadas a tablas
+│   ├── dto/                             ← clases para formularios y para mostrar datos
+│   ├── exceptions/                      ← RecursoNoEncontradoException
+│   └── Pruebas*.java                    ← demostraciones por consola
+└── resources
+    ├── application.properties           ← configuración
+    ├── import.sql                       ← datos iniciales
+    ├── static/css/piratas.css           ← estilos
+    └── templates/                       ← vistas Thymeleaf
+        ├── fragments.html
+        ├── piratas/  tripulaciones/  territorios/
+```
+
+| Paquete | Qué contiene | Ejemplo |
+|---|---|---|
+| `controllers` | Clases con `@Controller`: una por recurso | `PirataController` |
+| `services` | Clases con `@Service`: reglas de negocio y transacciones | `PirataService` |
+| `repositories` | Interfaces que extienden `JpaRepository` | `PirataRepository` |
+| `entities` | Clases con `@Entity`, una por tabla | `Pirata` |
+| `dto` | Clases sencillas que solo transportan datos | `PirataForm`, `TripulacionResumen` |
+| `exceptions` | Excepciones propias de la aplicación | `RecursoNoEncontradoException` |
+
+## 1.3. Las capas y cómo se hablan
+
+```mermaid
+flowchart LR
+    N[Navegador] -->|petición HTTP| C[Controlador]
+    C -->|llama a| S[Servicio]
+    S -->|llama a| R[Repositorio]
+    R -->|SQL| BD[(Base de datos H2)]
+    C -->|Model y nombre de la vista| V[Plantilla Thymeleaf]
+    V -->|HTML| N
+```
+
+| Capa | Qué hace | Qué no debe hacer | Ejemplo en la aplicación |
+|---|---|---|---|
+| **Controlador** | Lee los parámetros, valida el formulario, llama al servicio y elige la vista | Consultar la base de datos o aplicar reglas de negocio | `PirataController.listar` |
+| **Servicio** | Aplica las reglas de negocio y abre las transacciones | Conocer HTTP, `Model` o plantillas | `TripulacionService.fusionar` |
+| **Repositorio** | Consulta y modifica la base de datos | Aplicar reglas de negocio | `PirataRepository.filtrar` |
+| **Vista** | Pinta los datos que recibe en el `Model` | Llamar a servicios o repositorios | `piratas/lista.html` |
+
+La flecha va siempre en un sentido: **controlador → servicio → repositorio**. Un controlador nunca llama a un
+repositorio, y un repositorio nunca sabe que existe un controlador.
+
+### La inyección de dependencias
+
+Ninguna clase de la aplicación crea con `new` a las clases que necesita. Las declara como atributos y **Spring
+se las entrega** al crear el objeto:
+
+```java title="TripulacionController.java"
+@Controller
+@RequestMapping("/tripulaciones")
+@AllArgsConstructor
+public class TripulacionController {
+
+    private final TripulacionService service;    // Spring lo inyecta en el constructor
+
+    // ...
+}
+```
+
+- `@AllArgsConstructor` (de Lombok) genera un constructor con todos los atributos `final`. Spring lo usa para
+  crear el controlador y le pasa el servicio.
+- Spring conoce el servicio porque lo ha encontrado al arrancar: busca clases con `@Controller`, `@Service`...
+  a partir del paquete de `PiratasApplication` (`com.serra.piratas`) y de todos sus subpaquetes.
+- Los repositorios son **interfaces**: no hay ninguna clase que las implemente. Spring Data genera la
+  implementación en tiempo de ejecución y la ofrece igual que un servicio.
+
+:::note
+Por qué importa el paquete de PiratasApplication
+Si una clase con `@Service` estuviera fuera de `com.serra.piratas`, Spring no la encontraría y el arranque
+fallaría con un error del estilo `No qualifying bean of type ...`. Todo el código debe colgar del paquete
+principal.
+:::
+
+## 1.4. El modelo de datos
+
+```mermaid
+erDiagram
+    TRIPULACION ||--o{ PIRATA : "tiene"
+    FRUTA_DEL_DIABLO |o--o| PIRATA : "la come"
+    TRIPULACION }o--o{ TERRITORIO : "domina"
+    TRIPULACION {
+        bigint id PK
+        varchar nombre UK
+        varchar descripcion
+    }
+    PIRATA {
+        bigint id PK
+        varchar nombre UK
+        bigint recompensa
+        varchar descripcion
+        bigint tripulacion_id FK
+        bigint fruta_id FK
+    }
+    FRUTA_DEL_DIABLO {
+        bigint id PK
+        varchar nombre UK
+        varchar tipo
+    }
+    TERRITORIO {
+        bigint id PK
+        varchar nombre UK
+        varchar descripcion
+    }
+    TRIPULACION_TERRITORIO {
+        bigint tripulacion_id FK
+        bigint territorio_id FK
+    }
+```
+
+| Relación | Tipo | Lado propietario | Dónde se explica |
+|---|---|---|---|
+| Tripulación y pirata | Uno a muchos | `Pirata` (columna `tripulacion_id`) | Página 9 |
+| Pirata y fruta del diablo | Uno a uno | `Pirata` (columna `fruta_id`, única) | Página 10 |
+| Tripulación y territorio | Muchos a muchos | `Tripulacion` (tabla `tripulacion_territorio`) | Página 11 |
+
+## 1.5. Tabla de rutas
+
+| Método | Ruta | Código que la atiende | Vista | Se repasa en |
+|---|---|---|---|---|
+| GET | `/piratas` | `PirataController.listar` | `piratas/lista` | Páginas 3, 4 y 5 |
+| GET | `/piratas/{id}` | `PirataController.detalle` | `piratas/detalle` | Página 6 |
+| GET | `/piratas/nuevo` | `PirataController.nuevo` | `piratas/formulario` | Páginas 7 y 8 |
+| POST | `/piratas` | `PirataController.guardar` | Redirige a `/piratas` (o vuelve al formulario si hay errores) | Páginas 7 y 8 |
+| GET | `/tripulaciones` | `TripulacionController.listar` | `tripulaciones/lista` | Página 9 |
+| GET | `/tripulaciones/{id}` | `TripulacionController.detalle` | `tripulaciones/detalle` | Página 9 |
+| POST | `/tripulaciones/{id}/recompensa` | `TripulacionController.subirRecompensa` | Redirige a la ficha | Página 12 |
+| POST | `/tripulaciones/{id}/fusionar` | `TripulacionController.fusionar` | Redirige a la ficha | Página 13 |
+| GET | `/territorios` | `TerritorioController.listar` | `territorios/lista` | Página 11 |
+| GET | `/territorios/{id}` | `TerritorioController.detalle` | `territorios/detalle` | Página 11 |
+| GET | `/h2-console` | Consola de la base de datos (la ofrece Spring Boot) | Consola H2 | Página 2 |
+
+:::note
+Las frutas del diablo no tienen pantalla propia
+La fruta aparece dentro de la ficha del pirata y como desplegable en el formulario, pero no hay ninguna
+ruta `/frutas`. En la página 6 la crearás tú.
+:::
+
+## 1.6. Cómo se ejecuta
+
+| Forma | Cómo |
+|---|---|
+| Desde el entorno de desarrollo | Ejecutar la clase `PiratasApplication` |
+| Desde la terminal | `./mvnw spring-boot:run` (en Windows, `mvnw.cmd spring-boot:run`) |
+
+La aplicación queda en `http://localhost:8080/piratas`. Además hay tres **perfiles** que activan
+demostraciones por consola o cambian la configuración. Se activan con la propiedad
+`spring.profiles.active`:
+
+| Perfil | Qué activa |
+|---|---|
+| `relaciones` | `PruebasRelaciones`: demostración de las relaciones entre entidades |
+| `transacciones` | `PruebasTransacciones`: demostración de transacciones y `rollback` |
+| `sinosiv` | Desactiva `open-in-view` (se explica en la página 13) |
+
+```properties title="src/main/resources/application.properties"
+spring.profiles.active=relaciones
+```
+
+## 1.7. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| `Port 8080 was already in use` | Hay otra ejecución de la aplicación en marcha | Detener la anterior, o cambiar el puerto con `server.port=8081` |
+| `No qualifying bean of type ...` | La clase no tiene `@Service`/`@Controller`, o está fuera del paquete principal | Añadir la anotación y comprobar el paquete |
+| Una página muestra la plantilla sin datos (`Nombre`, `0 ฿`...) | Se abrió el archivo HTML directamente en el navegador, sin pasar por la aplicación | Abrir la ruta `http://localhost:8080/...` |
+| `Whitelabel Error Page` con 404 | La ruta no existe o está mal escrita | Comparar con la tabla de rutas |
+| La consola de H2 aparece vacía | Se usó una URL JDBC distinta a `jdbc:h2:mem:piratas` | Escribir exactamente esa URL (página 2) |
+
+## 1.8. Ejercicio guiado: rastrear una petición
+
+Este primer ejercicio **no requiere escribir código**. Consiste en seguir una petición por todas las capas,
+como haría un detective, hasta saber qué clases y qué consultas intervienen.
+
+### Enunciado
+
+Con la aplicación en marcha, abre `http://localhost:8080/tripulaciones/1` (la ficha de los Sombrero de Paja).
+Rellena esta tabla:
+
+| Pregunta | Tu respuesta |
+|---|---|
+| 1. ¿Qué método del controlador atiende la petición? | |
+| 2. ¿Qué dos métodos del servicio se llaman y para qué sirve cada uno? | |
+| 3. ¿Qué plantilla genera la página? | |
+| 4. ¿Cuántas sentencias SQL aparecen en la consola y qué datos pide cada una? | |
+
+### Paso 1. Encontrar el método del controlador
+
+<details>
+<summary>Pista 1 · ¿Qué debo mirar?</summary>
+
+Una ruta se construye con dos anotaciones: la de la **clase** (`@RequestMapping`) y la del **método**
+(`@GetMapping`, `@PostMapping`...). Hay que combinarlas.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿En qué archivo?</summary>
+
+La ruta empieza por `/tripulaciones`, así que el controlador es `TripulacionController`. Busca dentro el método
+cuya ruta sea `/{id}`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi la respuesta</summary>
+
+`@RequestMapping("/tripulaciones")` en la clase más `@GetMapping("/{id}")` en el método dan
+`GET /tripulaciones/{id}`. El valor `1` de la URL llega al parámetro anotado con `@PathVariable`.
+
+</details>
+
+### Paso 2. Seguir las llamadas al servicio
+
+<details>
+<summary>Pista 1 · ¿Qué debo mirar?</summary>
+
+Dentro del método del controlador, localiza las llamadas a `service.` y los atributos que se añaden al `Model`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Dónde se explica qué hace cada método?</summary>
+
+Abre `TripulacionService` y lee `obtenerConDetalle` y `listarOtras`. Fíjate en las llamadas al repositorio
+y en `Hibernate.initialize`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi la respuesta</summary>
+
+`obtenerConDetalle` carga la tripulación y fuerza la carga de sus piratas y sus territorios. `listarOtras`
+devuelve las demás tripulaciones, que se usan en el desplegable del formulario de fusión.
+
+</details>
+
+### Paso 3. Identificar la plantilla
+
+<details>
+<summary>Pista 1 · ¿Qué debo mirar?</summary>
+
+El método del controlador termina con un `return` de una cadena. Esa cadena es el nombre de la vista.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Dónde está el archivo?</summary>
+
+Las plantillas están en `src/main/resources/templates/`. El nombre de la vista se completa con ese prefijo y
+con la extensión `.html`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi la respuesta</summary>
+
+El método devuelve `"tripulaciones/detalle"`, que es el archivo
+`src/main/resources/templates/tripulaciones/detalle.html`.
+
+</details>
+
+### Paso 4. Contar las sentencias SQL
+
+<details>
+<summary>Pista 1 · ¿Dónde se ven?</summary>
+
+La propiedad `spring.jpa.show-sql=true` hace que Hibernate imprima en la consola cada consulta. Limpia la
+consola, recarga la página y cuenta las sentencias `select`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo las distingo?</summary>
+
+Mira la cláusula `from` y la cláusula `where` de cada sentencia: indican qué tabla se consulta y por qué dato
+se filtra.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi la respuesta</summary>
+
+Una consulta busca la tripulación por su `id`, otra pide los piratas con ese `tripulacion_id`, otra los
+territorios a través de la tabla `tripulacion_territorio` y otra todas las tripulaciones para el desplegable.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+| Pregunta | Respuesta |
+|---|---|
+| 1. Método del controlador | `TripulacionController.detalle`, por `@RequestMapping("/tripulaciones")` y `@GetMapping("/{id}")`. El `1` de la URL llega por `@PathVariable Long id`. |
+| 2. Métodos del servicio | `obtenerConDetalle(id)`: busca la tripulación e inicializa sus colecciones `piratas` y `territorios`. `listarOtras(id)`: devuelve las demás tripulaciones, ordenadas por nombre, para el desplegable de la fusión. |
+| 3. Plantilla | `templates/tripulaciones/detalle.html` (el controlador devuelve `"tripulaciones/detalle"`). |
+| 4. Sentencias SQL | **Cuatro**: (1) la tripulación por `id`; (2) sus piratas (`where tripulacion_id = ?`, ordenados por recompensa); (3) sus territorios, uniendo `tripulacion_territorio` con `territorio`; (4) todas las tripulaciones ordenadas por nombre. |
+
+Recorrido completo:
+
+```mermaid
+sequenceDiagram
+    participant N as Navegador
+    participant C as TripulacionController
+    participant S as TripulacionService
+    participant R as TripulacionRepository
+    participant BD as H2
+    N->>C: GET /tripulaciones/1
+    C->>S: obtenerConDetalle(1)
+    S->>R: findById(1)
+    R->>BD: select de tripulacion
+    S->>BD: select de pirata (Hibernate.initialize)
+    S->>BD: select de territorio (Hibernate.initialize)
+    S-->>C: Tripulacion con todo cargado
+    C->>S: listarOtras(1)
+    S->>R: findAllByOrderByNombreAsc()
+    R->>BD: select de todas las tripulaciones
+    C-->>N: vista tripulaciones/detalle (HTML)
+```
+
+</details>
+
+## 1.9. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| Capas | Controlador, servicio y repositorio, siempre en ese sentido de llamada |
+| Inyección de dependencias | Las clases declaran lo que necesitan y Spring se lo entrega; nadie usa `new` |
+| Escaneo de componentes | Spring busca `@Controller`, `@Service`... desde el paquete de `PiratasApplication` |
+| Repositorios | Son interfaces; Spring Data genera la implementación |
+| Modelo | `Pirata` pertenece a una `Tripulacion` (1:N), tiene como mucho una `FrutaDelDiablo` (1:1) y su tripulación domina `Territorio`s (N:M) |
+| Rutas | Se construyen sumando `@RequestMapping` de la clase y `@GetMapping`/`@PostMapping` del método |
+| Perfiles | `relaciones`, `transacciones` y `sinosiv` activan demostraciones o cambian la configuración |

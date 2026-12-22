@@ -1,0 +1,461 @@
+---
+id: repaso-territorios-muchos-a-muchos
+title: 11. Territorios, la relación muchos a muchos
+sidebar_label: 11. Muchos a muchos
+sidebar_position: 11
+description: El proceso completo de la relación entre tripulaciones y territorios. Tabla intermedia con @ManyToMany y @JoinTable, lado propietario y lado inverso, por qué usar Set y equals y hashCode con clave natural, métodos auxiliares, consultas que atraviesan la relación, listados sin N+1 y qué ocurre al borrar. Incluye un ejercicio guiado para asignar y quitar territorios.
+---
+
+# 11. Territorios: la relación muchos a muchos
+
+Una tripulación domina **varios** territorios, y un territorio puede ser dominado por **varias** tripulaciones
+(el Nuevo Mundo lo comparten los Cuatro Emperadores). En una base de datos relacional, esa relación **no se puede
+expresar con una sola clave foránea**: hace falta una tabla intermedia. Veremos cómo se declara, cómo se guarda y
+cómo se muestra.
+
+## 11.1. El modelo
+
+```mermaid
+erDiagram
+    TRIPULACION }o--o{ TERRITORIO : "domina"
+    TRIPULACION {
+        bigint id PK
+        varchar nombre UK
+    }
+    TERRITORIO {
+        bigint id PK
+        varchar nombre UK
+    }
+    TRIPULACION_TERRITORIO {
+        bigint tripulacion_id FK
+        bigint territorio_id FK
+    }
+```
+
+La tabla `tripulacion_territorio` tiene dos columnas, ambas claves foráneas, y la **pareja** de las dos es su clave
+primaria: una tripulación no puede dominar dos veces el mismo territorio. No hay ninguna entidad que la
+represente: JPA la gestiona por su cuenta.
+
+## 11.2. El lado propietario: `@ManyToMany` y `@JoinTable`
+
+```java title="entities/Tripulacion.java (extracto)"
+@ManyToMany
+@JoinTable(name = "tripulacion_territorio",
+        joinColumns = @JoinColumn(name = "tripulacion_id"),
+        inverseJoinColumns = @JoinColumn(name = "territorio_id"))
+@OrderBy("nombre")
+@ToString.Exclude
+private Set<Territorio> territorios = new HashSet<>();
+```
+
+| Elemento | Qué indica |
+|---|---|
+| `@ManyToMany` | Relación muchos a muchos |
+| `@JoinTable(name = ...)` | Nombre de la tabla intermedia |
+| `joinColumns` | La columna que apunta a **esta** entidad (`tripulacion_id`) |
+| `inverseJoinColumns` | La columna que apunta a la **otra** entidad (`territorio_id`) |
+| `@OrderBy("nombre")` | La colección se carga ordenada por nombre de territorio |
+| `Set` | Una colección sin duplicados (apartado 11.4) |
+
+## 11.3. El lado inverso: `mappedBy`
+
+```java title="entities/Territorio.java (extracto)"
+@ManyToMany(mappedBy = "territorios")
+@OrderBy("nombre")
+@ToString.Exclude
+private Set<Tripulacion> tripulaciones = new HashSet<>();
+```
+
+`mappedBy = "territorios"` es el nombre del atributo de `Tripulacion`: «esta relación ya está definida allí». En una
+relación bidireccional hay siempre un **propietario** y un **inverso**:
+
+| | Lado propietario | Lado inverso |
+|---|---|---|
+| Clase | `Tripulacion` | `Territorio` |
+| Anotación | `@ManyToMany` y `@JoinTable` | `@ManyToMany(mappedBy = ...)` |
+| Qué hace | Es quien escribe en la tabla intermedia | Solo se lee: permite ir del territorio a sus tripulaciones |
+
+La consecuencia práctica es la misma que en el uno a muchos: **solo cuenta lo que se cambia en el lado
+propietario**.
+
+## 11.4. `Set`, `equals` y `hashCode`
+
+En las relaciones muchos a muchos se usa `Set` y no `List`:
+
+| Con `List` | Con `Set` |
+|---|---|
+| Hibernate no puede identificar cada fila de la tabla intermedia; ante un cambio **borra todas las filas de esa tripulación y las vuelve a insertar** | Solo inserta o borra las filas afectadas |
+| Admite elementos repetidos | No admite duplicados |
+
+Un `Set` decide si dos objetos son «el mismo» con `equals` y `hashCode`. Por defecto, Java compara por
+**referencia**: dos objetos que representan la misma fila, cargados en momentos distintos, serían distintos. Por eso
+`Territorio` y `Tripulacion` se comparan por su **clave natural**, el `nombre`:
+
+```java title="entities/Territorio.java (extracto)"
+@Entity
+@Data
+@EqualsAndHashCode(onlyExplicitlyIncluded = true)
+public class Territorio {
+
+    @EqualsAndHashCode.Include
+    @Column(nullable = false, unique = true, length = 60)
+    private String nombre;
+    // ...
+}
+```
+
+Con esto, `territorios.contains(otroTerritorioConElMismoNombre)` es `true`, aunque sean dos objetos Java distintos.
+Es lo que usan los métodos auxiliares y el ejercicio de esta página.
+
+## 11.5. Métodos auxiliares
+
+```java title="entities/Tripulacion.java (extracto)"
+public void agregarTerritorio(Territorio territorio) {
+    territorios.add(territorio);
+    territorio.getTripulaciones().add(this);
+}
+
+public void quitarTerritorio(Territorio territorio) {
+    territorios.remove(territorio);
+    territorio.getTripulaciones().remove(this);
+}
+```
+
+Mantienen los dos lados coherentes en memoria. Lo que se guarda es lo del lado propietario:
+
+| Operación | Efecto en la tabla intermedia |
+|---|---|
+| `territorio.getTripulaciones().add(t)` (solo el lado inverso) | **Ninguno**: no se guarda nada |
+| `tripulacion.getTerritorios().add(te)` | `insert` de una fila |
+| `tripulacion.agregarTerritorio(te)` | `insert` de una fila, y los dos lados coherentes |
+| `tripulacion.quitarTerritorio(te)` | `delete` de la fila |
+
+La demostración `PruebasRelaciones` (perfil `relaciones`) lo enseña en la consola: primero cambia solo el lado
+inverso y no aparece ningún `insert`; después usa `agregarTerritorio` y sí aparece.
+
+## 11.6. Las pantallas
+
+### Lista de territorios
+
+```java title="repositories/TerritorioRepository.java"
+@Query("select distinct te from Territorio te left join fetch te.tripulaciones order by te.nombre")
+List<Territorio> listarConTripulaciones();
+```
+
+La plantilla muestra cuántas tripulaciones domina cada territorio (`te.tripulaciones.size()`). Con
+`left join fetch` las colecciones llegan cargadas en la **misma consulta**: sin ellas, habría una consulta extra por
+territorio (problema N+1). `left` hace que aparezcan también los territorios sin ninguna tripulación, y `distinct`
+evita territorios repetidos por la combinación de filas (en Hibernate 6 y posteriores ya no se duplican las
+entidades, pero es habitual escribirlo).
+
+### Ficha de un territorio
+
+```java title="repositories/TerritorioRepository.java"
+@Query("select te from Territorio te left join fetch te.tripulaciones where te.id = :id")
+Optional<Territorio> buscarConTripulaciones(@Param("id") Long id);
+```
+
+```html title="templates/territorios/detalle.html (extracto)"
+<ul class="lista-simple" th:unless="${territorio.tripulaciones.isEmpty()}">
+    <li th:each="t : ${territorio.tripulaciones}">
+        <a th:href="@{/tripulaciones/{id}(id=${t.id})}" th:text="${t.nombre}">Tripulación</a>
+    </li>
+</ul>
+<p th:if="${territorio.tripulaciones.isEmpty()}">Ninguna tripulación domina este territorio.</p>
+```
+
+Una colección se comprueba con `.isEmpty()`. (`#lists.isEmpty(...)` solo admite listas, y estas colecciones
+son `Set`.)
+
+## 11.7. Consultas que atraviesan la relación
+
+```java title="repositories/TripulacionRepository.java (extracto)"
+// Derivada: tripulaciones que dominan un territorio
+List<Tripulacion> findDistinctByTerritoriosNombre(String territorio);
+
+@Query("""
+        select distinct t from Tripulacion t
+        join t.territorios te
+        where te.nombre = :territorio
+        order by t.nombre
+        """)
+List<Tripulacion> buscarPorTerritorio(@Param("territorio") String territorio);
+```
+
+```java title="repositories/PirataRepository.java (extracto)"
+// Dos relaciones seguidas: pirata, su tripulación, y sus territorios
+List<Pirata> findDistinctByTripulacionTerritoriosNombre(String territorio);
+```
+
+`distinct` evita que un resultado se repita cuando se encuentra por varias filas. El nombre
+`findDistinctByTripulacionTerritoriosNombre` se lee: piratas cuya tripulación tiene un territorio con ese nombre.
+La consulta equivalente en JPQL encadena dos `join`:
+
+```java
+@Query("""
+        select distinct p from Pirata p
+        join p.tripulacion t
+        join t.territorios te
+        where te.nombre = :territorio
+        order by p.nombre
+        """)
+List<Pirata> buscarPorTerritorio(@Param("territorio") String territorio);
+```
+
+## 11.8. Borrar
+
+| Operación | Qué ocurre |
+|---|---|
+| Borrar una **tripulación** | Hibernate borra también sus filas de `tripulacion_territorio`, porque es el lado propietario |
+| Borrar un **territorio** que alguna tripulación domina | **Falla** con un error de clave foránea: es el lado inverso y Hibernate no toca la tabla intermedia. Antes hay que quitarlo de sus tripulaciones |
+| `cascade = REMOVE` o `ALL` | **No se usa nunca en un muchos a muchos**: los elementos se comparten, y borrar una tripulación borraría los territorios que otras siguen dominando |
+
+:::note
+Cuando la relación tiene datos propios
+Si lo que se guarda en la relación tiene información propia (la **fecha** en que una tripulación conquistó un
+territorio, o cuánto tiempo lo domina), un `@ManyToMany` no sirve, porque la tabla intermedia no puede tener más
+columnas. Se resuelve creando una **entidad intermedia** (`Conquista`, con la tripulación, el territorio y la
+fecha), con un `@ManyToOne` hacia cada lado.
+:::
+
+## 11.9. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| El territorio no se guarda en la tripulación | Solo se modificó el lado inverso | Cambiar `tripulacion.getTerritorios()` o usar `agregarTerritorio` |
+| Aparecen un `delete` y muchos `insert` al cambiar un solo territorio | La colección es una `List` | Usar `Set` |
+| Elementos duplicados o «perdidos» dentro de un `Set` | `equals` y `hashCode` por referencia o por `id` | Basarlos en una clave natural |
+| `StackOverflowError` al imprimir una entidad | `toString` recorre la relación bidireccional | `@ToString.Exclude` |
+| Violación de clave foránea al borrar un territorio | Alguna tripulación lo domina | Quitarlo antes de sus tripulaciones |
+| `MultipleBagFetchException` | `join fetch` de dos colecciones de tipo `List` a la vez | Usar `Set` o cargar las colecciones en consultas separadas |
+| Aparece una tabla `tripulacion_territorios` o `territorio_tripulaciones` extra | Falta `mappedBy` en el lado inverso | Añadir `mappedBy` |
+
+## 11.10. Ejercicio guiado: asignar y quitar territorios desde la ficha
+
+### Enunciado
+
+En la ficha de una tripulación, dentro del panel de territorios:
+
+- Cada territorio que domina lleva un botón **«Quitar»**.
+- Debajo hay un desplegable con los territorios que **todavía no domina** y un botón **«Asignar»**. Si ya los
+  domina todos, el desplegable no aparece.
+- Ambas operaciones redirigen a la ficha de la tripulación con un mensaje.
+
+### Resultado esperado
+
+Para «Piratas del Sombrero de Paja», que no domina ningún territorio, el desplegable muestra los 15. Al asignar
+«Dressrosa», aparece en la lista con su botón «Quitar» y desaparece del desplegable. En la ficha del territorio
+Dressrosa aparece ahora esa tripulación.
+
+### Paso 1. El servicio: qué territorios quedan por asignar
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Los territorios que **no** domina son todos los que existen **menos** los que ya tiene. Para obtener «todos» hace
+falta el repositorio de territorios, que `TripulacionService` aún no tiene.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo sé si ya lo tiene?</summary>
+
+Con `tripulacion.getTerritorios().contains(territorio)`. Funciona porque `Territorio` compara por nombre
+(`equals` y `hashCode` con clave natural). Acceder a la colección perezosa funciona dentro de la transacción del
+servicio.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+public List<Territorio> territoriosDisponibles(Long tripulacionId) {
+    Tripulacion tripulacion = buscar(tripulacionId);
+    return territorioRepo.findAllByOrderByNombreAsc().stream()
+            .filter(t -> !tripulacion.getTerritorios().______(t))
+            .toList();
+}
+```
+
+</details>
+
+### Paso 2. El servicio: asignar y quitar
+
+<details>
+<summary>Pista 1 · ¿Hace falta `save`?</summary>
+
+No. La tripulación y el territorio se cargan dentro de la transacción: si se modifica la colección del lado
+propietario, Hibernate genera el `insert` o el `delete` en la tabla intermedia al terminar.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué método de la entidad uso?</summary>
+
+Los métodos auxiliares de `Tripulacion`, que mantienen los dos lados coherentes.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@Transactional
+public void asignarTerritorio(Long tripulacionId, Long territorioId) {
+    Tripulacion tripulacion = buscar(tripulacionId);
+    Territorio territorio = territorioRepo.findById(territorioId)
+            .orElseThrow(() -> new RecursoNoEncontradoException("No existe el territorio " + territorioId));
+    tripulacion.______(territorio);
+}
+```
+
+</details>
+
+### Paso 3. El controlador
+
+<details>
+<summary>Pista 1 · ¿Qué rutas hacen falta?</summary>
+
+Dos `POST`: uno para asignar, que recibe el identificador del territorio elegido en el desplegable, y otro para
+quitar, que lo recibe en la ruta.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué añado a la ficha?</summary>
+
+El método `detalle` ya envía la tripulación y las demás. Añade `disponibles` con los territorios por asignar.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi las rutas</summary>
+
+```java
+@PostMapping("/{id}/territorios")
+public String asignarTerritorio(@PathVariable Long id, @RequestParam Long territorioId, ...) { ... }
+
+@PostMapping("/{id}/territorios/{territorioId}/quitar")
+public String quitarTerritorio(@PathVariable Long id, @PathVariable Long territorioId, ...) { ... }
+```
+
+</details>
+
+### Paso 4. La plantilla
+
+<details>
+<summary>Pista 1 · ¿Dónde se añade?</summary>
+
+En el panel «Territorios que domina» de `tripulaciones/detalle.html`: un pequeño formulario por cada
+territorio de la lista y, debajo, el desplegable.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo oculto el desplegable?</summary>
+
+Con `th:unless="${disponibles.isEmpty()}"` en el formulario de asignar.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="services/TripulacionService.java"
+// añadir el campo (junto a repo y pirataRepo)
+private final TerritorioRepository territorioRepo;
+
+public List<Territorio> territoriosDisponibles(Long tripulacionId) {
+    Tripulacion tripulacion = buscar(tripulacionId);
+    return territorioRepo.findAllByOrderByNombreAsc().stream()
+            .filter(t -> !tripulacion.getTerritorios().contains(t))
+            .toList();
+}
+
+@Transactional
+public void asignarTerritorio(Long tripulacionId, Long territorioId) {
+    Tripulacion tripulacion = buscar(tripulacionId);
+    Territorio territorio = territorioRepo.findById(territorioId)
+            .orElseThrow(() -> new RecursoNoEncontradoException("No existe el territorio " + territorioId));
+    tripulacion.agregarTerritorio(territorio);
+}
+
+@Transactional
+public void quitarTerritorio(Long tripulacionId, Long territorioId) {
+    Tripulacion tripulacion = buscar(tripulacionId);
+    Territorio territorio = territorioRepo.findById(territorioId)
+            .orElseThrow(() -> new RecursoNoEncontradoException("No existe el territorio " + territorioId));
+    tripulacion.quitarTerritorio(territorio);
+}
+```
+
+```java title="controllers/TripulacionController.java"
+// en detalle(...), añadir:
+model.addAttribute("disponibles", service.territoriosDisponibles(id));
+
+@PostMapping("/{id}/territorios")
+public String asignarTerritorio(@PathVariable Long id,
+        @RequestParam Long territorioId,
+        RedirectAttributes flash) {
+    service.asignarTerritorio(id, territorioId);
+    flash.addFlashAttribute("mensaje", "Territorio asignado");
+    return "redirect:/tripulaciones/" + id;
+}
+
+@PostMapping("/{id}/territorios/{territorioId}/quitar")
+public String quitarTerritorio(@PathVariable Long id,
+        @PathVariable Long territorioId,
+        RedirectAttributes flash) {
+    service.quitarTerritorio(id, territorioId);
+    flash.addFlashAttribute("mensaje", "Territorio quitado");
+    return "redirect:/tripulaciones/" + id;
+}
+```
+
+```html title="templates/tripulaciones/detalle.html (panel de territorios)"
+<ul class="lista-simple" th:unless="${tripulacion.territorios.isEmpty()}">
+    <li th:each="te : ${tripulacion.territorios}">
+        <a th:href="@{/territorios/{id}(id=${te.id})}" th:text="${te.nombre}">Territorio</a>
+        <form method="post"
+              th:action="@{/tripulaciones/{id}/territorios/{tid}/quitar(id=${tripulacion.id}, tid=${te.id})}">
+            <button class="boton boton-sec" type="submit">Quitar</button>
+        </form>
+    </li>
+</ul>
+<p th:if="${tripulacion.territorios.isEmpty()}">No domina ningún territorio.</p>
+
+<form class="form-linea" method="post" th:unless="${disponibles.isEmpty()}"
+      th:action="@{/tripulaciones/{id}/territorios(id=${tripulacion.id})}">
+    <select name="territorioId" required>
+        <option th:each="d : ${disponibles}" th:value="${d.id}" th:text="${d.nombre}"></option>
+    </select>
+    <button class="boton" type="submit">Asignar</button>
+</form>
+```
+
+Imports nuevos: `TerritorioRepository` y `Territorio` en el servicio; `PathVariable`/`PostMapping` en el controlador
+ya estaban. La ficha debe mostrar el mensaje *flash* (`th:if="${mensaje}"`), como ya hace.
+
+Por qué funciona: `agregarTerritorio` modifica la colección `territorios`, que es la del **lado propietario**.
+Al terminar la transacción, Hibernate compara la colección con la que cargó y genera
+`insert into tripulacion_territorio ...` (o `delete ...` al quitar). El filtro de disponibles usa `contains`, que
+funciona porque `Territorio` define `equals` y `hashCode` por su nombre.
+
+</details>
+
+## 11.11. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| Muchos a muchos | Necesita una tabla intermedia; el lado propietario la define con `@JoinTable` |
+| Lado inverso | `@ManyToMany(mappedBy = ...)`: solo permite navegar |
+| `Set` | Evita duplicados y reinserciones completas; necesita `equals` y `hashCode` por clave natural |
+| Métodos auxiliares | `agregarTerritorio` y `quitarTerritorio` mantienen los dos lados coherentes |
+| Solo cuenta el propietario | Cambiar solo el lado inverso no guarda nada |
+| Listados | `left join fetch` (o DTO) evita el problema N+1 |
+| Consultas | `findDistinctByTerritoriosNombre` y `join t.territorios te` atraviesan la relación |
+| Borrado | Sin `cascade` en un muchos a muchos; un territorio dominado no se puede borrar sin quitarlo antes |
+| Datos propios en la relación | Se convierte en una entidad intermedia |

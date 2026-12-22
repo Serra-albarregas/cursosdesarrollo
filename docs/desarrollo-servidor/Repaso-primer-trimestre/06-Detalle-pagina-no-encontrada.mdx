@@ -1,0 +1,434 @@
+---
+id: repaso-detalle-no-encontrado
+title: 6. Detalle de un elemento y página no encontrada
+sidebar_label: 6. Detalle y 404
+sidebar_position: 6
+description: El proceso de ver la ficha de un elemento con GET /piratas/{id}. Variables de ruta con @PathVariable, rutas fijas frente a rutas con variable, Optional y orElseThrow, excepción propia con 404, carga de los datos relacionados con join fetch y cómo mostrar datos opcionales en la plantilla. Incluye un ejercicio guiado para crear la ficha de una fruta del diablo.
+---
+
+# 6. Detalle de un elemento y página no encontrada
+
+Desde la lista de carteles se hace clic en un pirata y se abre su ficha. La dirección contiene el identificador
+del pirata (`/piratas/7`), y el servidor tiene que **localizarlo**, **mostrarlo** y, si no existe,
+**responder que no lo encuentra**. Son tres situaciones distintas en un mismo proceso.
+
+## 6.1. El recorrido
+
+```mermaid
+sequenceDiagram
+    participant N as Navegador
+    participant C as PirataController
+    participant S as PirataService
+    participant R as PirataRepository
+    participant BD as H2
+    N->>C: GET /piratas/7
+    C->>S: obtener(7)
+    S->>R: buscarConDetalle(7)
+    R->>BD: select con join fetch
+    alt existe
+        BD-->>S: el pirata con todo cargado
+        S-->>C: Pirata
+        C-->>N: 200 y la vista piratas/detalle
+    else no existe
+        BD-->>S: ninguna fila
+        S-->>C: RecursoNoEncontradoException
+        C-->>N: 404 Not Found
+    end
+```
+
+## 6.2. La variable de ruta: `@PathVariable`
+
+```java title="controllers/PirataController.java (extracto)"
+@GetMapping("/{id}")
+public String detalle(@PathVariable Long id, Model model) {
+    // Si no existe, el servicio lanza RecursoNoEncontradoException y Spring responde con un 404
+    model.addAttribute("pirata", pirataService.obtener(id));
+    return "piratas/detalle";
+}
+```
+
+| Elemento | Qué hace |
+|---|---|
+| `{id}` en la ruta | Un **hueco**: acepta cualquier valor en esa posición |
+| `@PathVariable Long id` | Recoge el valor del hueco. El nombre del parámetro debe coincidir con el del hueco |
+| Conversión | El texto de la URL se convierte en `Long`: en `/piratas/7`, `id` vale `7` |
+
+| URL | Resultado |
+|---|---|
+| `/piratas/7` | `id` vale `7`; se busca el pirata |
+| `/piratas/9999` | `id` vale `9999`; no existe, se responde con 404 |
+| `/piratas/abc` | No se puede convertir a número: se responde con 400 Bad Request |
+
+### `@PathVariable` frente a `@RequestParam`
+
+| | `@PathVariable` | `@RequestParam` |
+|---|---|---|
+| Dónde viaja | En la ruta: `/piratas/7` | En la cadena de consulta: `/piratas?id=7` |
+| Se usa para | **Identificar** un recurso concreto | **Modificar** una consulta: filtros, página, orden |
+| ¿Es opcional? | No: sin él, la ruta es otra | Sí, si se indica `required = false` |
+
+### Rutas fijas y rutas con variable
+
+En `PirataController` conviven `/piratas/nuevo` (el formulario) y `/piratas/{id}` (la ficha). La segunda
+aceptaría también la palabra `nuevo`. Cuando varias rutas pueden coincidir, Spring elige **la más específica**:
+la ruta fija gana a la que tiene variable. Por eso `/piratas/nuevo` abre el formulario y no intenta convertir
+`nuevo` en un número.
+
+## 6.3. El servicio y la consulta
+
+```java title="services/PirataService.java"
+public Pirata obtener(Long id) {
+    return repo.buscarConDetalle(id)
+            .orElseThrow(() -> new RecursoNoEncontradoException("No existe el pirata " + id));
+}
+```
+
+```java title="repositories/PirataRepository.java"
+@Query("""
+        select p from Pirata p
+        join fetch p.tripulacion t
+        left join fetch t.territorios
+        left join fetch p.fruta
+        where p.id = :id
+        """)
+Optional<Pirata> buscarConDetalle(@Param("id") Long id);
+```
+
+La ficha muestra el pirata, su tripulación, los territorios de su tripulación y su fruta. Con `join fetch` se
+traen **todos esos datos en una sola consulta**:
+
+```sql
+select p1_0.id, ..., t1_0.id, ..., t2_1.id, t2_1.nombre, ..., f1_0.id, f1_0.nombre, f1_0.tipo
+from pirata p1_0
+join tripulacion t1_0 on t1_0.id = p1_0.tripulacion_id
+left join (tripulacion_territorio t2_0 join territorio t2_1 on t2_1.id = t2_0.territorio_id)
+       on t1_0.id = t2_0.tripulacion_id
+left join fruta_del_diablo f1_0 on f1_0.id = p1_0.fruta_id
+where p1_0.id = ?
+```
+
+| Parte | Qué hace |
+|---|---|
+| `join fetch p.tripulacion` | Une y **carga** la tripulación. Es `join` a secas porque todo pirata tiene una |
+| `left join fetch t.territorios` | Carga los territorios de la tripulación; `left` porque puede no tener ninguno |
+| `left join fetch p.fruta` | Carga la fruta; `left` porque un pirata puede no tener |
+
+Si el servicio usara `repo.findById(id)`, la tripulación, los territorios y la fruta (todos `LAZY`) se
+cargarían más tarde, uno a uno, cuando la plantilla los leyera. Con `open-in-view` desactivado, la plantilla
+fallaría con una `LazyInitializationException` (página 13).
+
+## 6.4. `Optional` y la excepción 404
+
+El método del repositorio devuelve un `Optional<Pirata>`: una caja que puede contener un pirata o estar vacía.
+No devuelve `null`, para obligar a decidir qué hacer cuando no hay resultado.
+
+| Método de `Optional` | Qué hace |
+|---|---|
+| `isPresent()` / `isEmpty()` | Dice si hay valor |
+| `get()` | Devuelve el valor; **falla** si está vacío (evítalo) |
+| `orElse(otro)` | Devuelve el valor o, si no hay, otro valor |
+| `orElseThrow(() -> ...)` | Devuelve el valor o, si no hay, **lanza la excepción** indicada |
+
+```java title="exceptions/RecursoNoEncontradoException.java"
+@ResponseStatus(HttpStatus.NOT_FOUND)
+public class RecursoNoEncontradoException extends RuntimeException {
+
+    public RecursoNoEncontradoException(String mensaje) {
+        super(mensaje);
+    }
+}
+```
+
+`@ResponseStatus(HttpStatus.NOT_FOUND)` le dice a Spring que, cuando esta excepción salga de un controlador,
+responda con el código **404**. La secuencia completa es:
+
+1. El servicio hace `orElseThrow` y lanza la excepción.
+2. Nadie la captura; sube hasta Spring MVC.
+3. Spring lee la anotación y prepara una respuesta `404 Not Found`.
+4. Spring Boot muestra su página de error (la *Whitelabel Error Page*).
+
+El servicio no menciona HTTP en ningún momento: lanza una excepción propia de la aplicación y es la anotación
+la que la traduce.
+
+:::note
+Una página de error con el estilo de la aplicación
+Spring Boot busca plantillas llamadas `error/404.html` (o `error/4xx.html`) dentro de `templates`. Si creas
+`templates/error/404.html`, esa será la página que vea el usuario cuando algo no exista.
+:::
+
+## 6.5. La plantilla de la ficha
+
+```html title="templates/piratas/detalle.html (extracto)"
+<h1 th:text="${pirata.nombre}">Nombre</h1>
+
+<dl class="ficha">
+    <dt>Tripulación</dt>
+    <dd>
+        <a th:href="@{/tripulaciones/{id}(id=${pirata.tripulacion.id})}"
+           th:text="${pirata.tripulacion.nombre}">Tripulación</a>
+    </dd>
+    <dt>Fruta del Diablo</dt>
+    <dd th:if="${pirata.fruta != null}"
+        th:text="|${pirata.fruta.nombre} (${pirata.fruta.tipo.etiqueta})|">Gomu Gomu no Mi (Paramecia)</dd>
+    <dd th:if="${pirata.fruta == null}">Ninguna</dd>
+    <dt>Descripción</dt>
+    <dd th:text="${#strings.isEmpty(pirata.descripcion)} ? 'Sin datos' : ${pirata.descripcion}">Sin datos</dd>
+</dl>
+```
+
+| Técnica | Para qué sirve |
+|---|---|
+| `@{/tripulaciones/{id}(id=${pirata.tripulacion.id})}` | Construye un enlace con variable de ruta: Thymeleaf sustituye `{id}` por el valor |
+| `th:if` / comprobación de `null` | Los datos opcionales (fruta) **no pueden leerse** sin comprobar antes que existen |
+| `\|${a} (${b})\|` | Mezcla texto fijo y variables en una sola expresión |
+| `cond ? 'a' : 'b'` | Operador ternario dentro de una expresión |
+| `#strings.isEmpty(x)` | Es verdadero si el texto es `null` o está vacío |
+
+Navegar con el punto (`pirata.fruta.nombre`) cuando `fruta` es `null` produce un error al generar la página.
+Por eso la ficha comprueba `pirata.fruta != null` antes de leer el nombre de la fruta.
+
+## 6.6. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| Error 500 al generar la página, con `EL1007E: Property or field 'nombre' cannot be found on null` | Se lee una propiedad de un dato `null` (por ejemplo, la fruta de un pirata que no tiene) | Comprobar con `th:if` antes de usarlo |
+| `/piratas/nuevo` devuelve 400 Bad Request | Falta el método con la ruta fija y `nuevo` se intenta convertir en un `Long` | Comprobar que existe `@GetMapping("/nuevo")` |
+| `NoSuchElementException: No value present` | Se usó `get()` sobre un `Optional` vacío | Usar `orElseThrow` o `orElse` |
+| La ficha devuelve 500 en lugar de 404 | La excepción no tiene `@ResponseStatus`, o el servicio lanza otra (`IllegalArgumentException`) | Lanzar `RecursoNoEncontradoException` |
+| `Name for argument of type [Long] not specified` | El nombre del parámetro no se conserva al compilar | Compilar con `-parameters` (Spring Boot lo hace) o escribir `@PathVariable("id")` |
+| `LazyInitializationException` en la ficha | La plantilla lee datos `LAZY` que el servicio no cargó | Cargarlos en la consulta (`join fetch`) |
+| 400 Bad Request en `/piratas/abc` | El valor no se puede convertir a `Long` | Es el comportamiento esperado |
+
+## 6.7. Ejercicio guiado: la ficha de una fruta del diablo
+
+Las frutas aparecen en la ficha del pirata, pero no tienen página propia. Vas a crear una.
+
+### Enunciado
+
+Crea la ruta `GET /frutas/{id}`, que muestre el **nombre**, el **tipo** y el **dueño** de la fruta. Si la fruta
+no tiene dueño, debe decir «Sin dueño: está libre»; si el dueño existe, debe ser un enlace a su ficha. Si la
+fruta no existe, la respuesta debe ser un 404. Además, en la ficha del pirata, el nombre de su fruta debe ser
+un enlace a la nueva página.
+
+### Resultado esperado
+
+- `/frutas/1` muestra una fruta, su tipo y quién la tiene.
+- Una fruta libre muestra «Sin dueño: está libre» (puedes encontrar una en la consola de H2 con
+  `SELECT id, nombre FROM fruta_del_diablo f WHERE NOT EXISTS (SELECT 1 FROM pirata p WHERE p.fruta_id = f.id)`).
+- `/frutas/99999` devuelve un 404.
+
+### Paso 1. Encontrar al dueño de una fruta
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+La fruta **no sabe** quién la tiene: la relación es unidireccional y la clave foránea (`fruta_id`) está en la
+tabla `pirata`. Hay que preguntarle al repositorio de **piratas**.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué tipo de método y qué devuelve?</summary>
+
+Una consulta derivada que busque por el `id` de la fruta. Como puede haber un dueño o ninguno, devuelve un
+`Optional<Pirata>`.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+Optional<Pirata> findBy______Id(Long frutaId);
+```
+
+</details>
+
+### Paso 2. Los métodos del servicio
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+`FrutaDelDiabloService` ya existe, pero solo conoce el repositorio de frutas. Necesita dos métodos nuevos y
+acceso al repositorio de piratas.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué hace cada método?</summary>
+
+`obtener(id)` busca la fruta y, si no existe, lanza la excepción que ya conoces. `buscarDueno(id)` devuelve el
+`Optional` del repositorio de piratas.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+public FrutaDelDiablo obtener(Long id) {
+    return repo.findById(id)
+            .orElseThrow(() -> new ______________________("No existe la fruta " + id));
+}
+```
+
+</details>
+
+### Paso 3. El controlador
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Un controlador nuevo, `FrutaController`, con el prefijo `/frutas` y un método para `/{id}`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué le pasa a la vista?</summary>
+
+Dos atributos: la fruta y el dueño. El dueño puede no existir: conviértelo con `orElse(null)` para que la
+plantilla pueda preguntar si es `null`.
+
+</details>
+
+### Paso 4. La plantilla
+
+<details>
+<summary>Pista 1 · ¿Qué concepto necesito?</summary>
+
+Una plantilla nueva en `templates/frutas/`. Puedes copiar la estructura de la ficha del pirata y quedarte con
+el título, la lista `dl` y el botón de volver.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo distingo con dueño y sin dueño?</summary>
+
+Con dos etiquetas `dd` y `th:if`: una cuando `dueno != null` y otra cuando `dueno == null`.
+
+</details>
+
+### Paso 5. Enlazar desde la ficha del pirata
+
+<details>
+<summary>Pista 1 · ¿Qué debo cambiar?</summary>
+
+En `piratas/detalle.html`, la línea de la fruta es un `dd` con `th:text`. Debe convertirse en un `dd` que
+contenga un enlace.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué enlace?</summary>
+
+Uno con variable de ruta, como el de la tripulación: `@{/frutas/{id}(id=${pirata.fruta.id})}`.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="repositories/PirataRepository.java (añadir)"
+Optional<Pirata> findByFrutaId(Long frutaId);
+```
+
+```java title="services/FrutaDelDiabloService.java"
+@Service
+@AllArgsConstructor
+@Transactional(readOnly = true)
+public class FrutaDelDiabloService {
+
+    private final FrutaDelDiabloRepository repo;
+    private final PirataRepository pirataRepo;
+
+    public List<FrutaDelDiablo> listarLibres() {
+        return repo.buscarLibres();
+    }
+
+    public FrutaDelDiablo obtener(Long id) {
+        return repo.findById(id)
+                .orElseThrow(() -> new RecursoNoEncontradoException("No existe la fruta " + id));
+    }
+
+    public Optional<Pirata> buscarDueno(Long frutaId) {
+        return pirataRepo.findByFrutaId(frutaId);
+    }
+}
+```
+
+```java title="controllers/FrutaController.java"
+@Controller
+@RequestMapping("/frutas")
+@AllArgsConstructor
+public class FrutaController {
+
+    private final FrutaDelDiabloService service;
+
+    @GetMapping("/{id}")
+    public String detalle(@PathVariable Long id, Model model) {
+        model.addAttribute("fruta", service.obtener(id));
+        model.addAttribute("dueno", service.buscarDueno(id).orElse(null));
+        return "frutas/detalle";
+    }
+}
+```
+
+```html title="templates/frutas/detalle.html"
+<!DOCTYPE html>
+<html lang="es" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{fragments :: head(${fruta.nombre})}"></head>
+<body>
+<header th:replace="~{fragments :: cabecera}"></header>
+
+<main class="contenedor">
+    <article class="cartel cartel-grande">
+        <span class="cartel-wanted">FRUTA</span>
+        <h1 th:text="${fruta.nombre}">Gomu Gomu no Mi</h1>
+
+        <dl class="ficha">
+            <dt>Tipo</dt>
+            <dd th:text="${fruta.tipo.etiqueta}">Paramecia</dd>
+            <dt>Dueño</dt>
+            <dd th:if="${dueno != null}">
+                <a th:href="@{/piratas/{id}(id=${dueno.id})}" th:text="${dueno.nombre}">Monkey D. Luffy</a>
+            </dd>
+            <dd th:if="${dueno == null}">Sin dueño: está libre</dd>
+        </dl>
+    </article>
+
+    <p class="centrado"><a class="boton boton-sec" th:href="@{/piratas}">← Volver a los carteles</a></p>
+</main>
+</body>
+</html>
+```
+
+```html title="templates/piratas/detalle.html (sustituir el dd de la fruta con valor)"
+<dd th:if="${pirata.fruta != null}">
+    <a th:href="@{/frutas/{id}(id=${pirata.fruta.id})}"
+       th:text="|${pirata.fruta.nombre} (${pirata.fruta.tipo.etiqueta})|">Gomu Gomu no Mi (Paramecia)</a>
+</dd>
+```
+
+Imports nuevos en `FrutaDelDiabloService`: `Optional`, `Pirata`, `PirataRepository` y
+`RecursoNoEncontradoException`.
+
+Por qué funciona: `findByFrutaId` se interpreta como «piratas cuyo atributo `fruta` tiene este `id`» y usa
+directamente la columna `fruta_id`. Cuando la fruta no existe, `obtener` lanza `RecursoNoEncontradoException`
+y Spring responde con un 404. Cuando existe pero nadie la tiene, `buscarDueno` devuelve un `Optional` vacío,
+`orElse(null)` lo convierte en `null` y la plantilla muestra «Sin dueño».
+
+</details>
+
+## 6.8. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| `@PathVariable` | Recoge un valor de la ruta (`/piratas/{id}`); sirve para identificar un recurso |
+| Ruta fija y ruta con variable | Cuando coinciden, gana la más específica (`/nuevo` antes que `/{id}`) |
+| `join fetch` | Carga la entidad y sus relaciones en una sola consulta, listas para la vista |
+| `Optional` | Representa «puede que no haya resultado»; se resuelve con `orElseThrow` |
+| `@ResponseStatus` | Traduce una excepción propia en un código HTTP (404) sin que el servicio conozca HTTP |
+| Datos opcionales | Se comprueban con `th:if` antes de navegar por ellos |
+| Códigos | 200 correcto, 404 no existe, 400 valor que no se puede convertir |

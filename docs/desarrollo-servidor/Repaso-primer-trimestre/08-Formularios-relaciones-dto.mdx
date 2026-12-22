@@ -1,0 +1,513 @@
+---
+id: repaso-formularios-relaciones-dto
+title: 8. Formularios con relaciones y DTO
+sidebar_label: 8. Formularios con relaciones y DTO
+sidebar_position: 8
+description: Cómo se da de alta un pirata cuando el formulario debe elegir una tripulación y una fruta. Por qué usar un DTO de formulario en lugar de la entidad, desplegables con identificadores, conversión de identificadores en entidades en el servicio, la regla del uno a uno (fruta con un único dueño) y las tres líneas de defensa. Incluye un ejercicio guiado para editar un pirata.
+---
+
+# 8. Formularios con relaciones y DTO
+
+En la página 7 vimos el proceso de alta con campos de texto. Pero un pirata no son solo un nombre y una
+recompensa: **pertenece a una tripulación** y **puede tener una fruta del diablo**. Esos dos datos son
+relaciones con otras entidades, y un formulario HTML solo sabe enviar texto. Esta página explica cómo se
+resuelve ese salto y por qué el formulario no trabaja con la entidad `Pirata`, sino con una clase propia.
+
+## 8.1. El problema: la entidad y el formulario no hablan el mismo idioma
+
+```java title="entities/Pirata.java (extracto)"
+@ManyToOne(fetch = FetchType.LAZY)
+@JoinColumn(name = "tripulacion_id", nullable = false)
+private Tripulacion tripulacion;      // un OBJETO
+
+@OneToOne(fetch = FetchType.LAZY)
+@JoinColumn(name = "fruta_id", unique = true)
+private FrutaDelDiablo fruta;         // un OBJETO
+```
+
+El navegador no puede enviar un objeto `Tripulacion`: envía el texto `tripulacionId=3`. Si el formulario se
+enlazara directamente con `Pirata`, habría que enseñar a Spring a convertir `"3"` en una tripulación (un
+*formatter* que consulte la base de datos). Y hay más problemas:
+
+| Problema al enlazar el formulario con la entidad | Qué ocurre |
+|---|---|
+| El *binding* acepta cualquier atributo de la entidad | Un `POST` manipulado con `id=5` **sobrescribe** el pirata 5 |
+| El tipo del atributo (`Tripulacion`) no coincide con lo que envía el formulario (`3`) | Hay que escribir conversiones aparte |
+| Las anotaciones de JPA y las de validación del formulario se mezclan | La entidad acaba sirviendo a dos fines |
+| El formulario podría necesitar campos que no existen en la entidad | No hay dónde ponerlos |
+
+La solución es una clase intermedia con **solo los campos del formulario**: un **DTO** (*Data Transfer Object*).
+
+## 8.2. El DTO de formulario
+
+```java title="dto/PirataForm.java"
+@Data
+public class PirataForm {
+
+    @NotBlank(message = "El nombre es obligatorio")
+    @Size(min = 2, max = 60, message = "El nombre debe tener entre 2 y 60 caracteres")
+    private String nombre;
+
+    @NotNull(message = "Debes elegir una tripulación")
+    private Long tripulacionId;
+
+    private Long frutaId; // opcional
+
+    @NotNull(message = "La recompensa es obligatoria")
+    @PositiveOrZero(message = "La recompensa no puede ser negativa")
+    private Long recompensa;
+
+    @Size(max = 500, message = "Máximo 500 caracteres")
+    private String descripcion;
+}
+```
+
+| Característica | Por qué |
+|---|---|
+| **No tiene `id`** | Nadie puede sobrescribir un pirata existente enviando un identificador |
+| `tripulacionId` y `frutaId` son `Long` | Es lo que envía el formulario: un número, no un objeto |
+| Lleva las validaciones del formulario | Quedan separadas de las anotaciones de JPA de la entidad |
+| Sin anotaciones de JPA | No es una entidad: no se guarda, solo transporta datos |
+
+## 8.3. Los desplegables
+
+```html title="templates/piratas/formulario.html (extracto)"
+<select id="tripulacionId" th:field="*{tripulacionId}">
+    <option value="">— Elige una tripulación —</option>
+    <option th:each="t : ${tripulaciones}" th:value="${t.id}" th:text="${t.nombre}"></option>
+</select>
+
+<select id="frutaId" th:field="*{frutaId}">
+    <option value="">Ninguna</option>
+    <option th:each="f : ${frutas}" th:value="${f.id}"
+            th:text="|${f.nombre} (${f.tipo.etiqueta})|"></option>
+</select>
+```
+
+| Detalle | Explicación |
+|---|---|
+| `th:field="*{tripulacionId}"` | Enlaza el desplegable con el atributo `tripulacionId` del DTO |
+| `th:value="${t.id}"` | Lo que **se envía** al elegir la opción es el identificador |
+| `th:text="${t.nombre}"` | Lo que **ve** el usuario es el nombre |
+| `<option value="">` | Opción vacía: envía una cadena vacía, que el *binding* convierte en `null` |
+| Opción marcada | Si `tripulacionId` ya tiene valor (al volver con errores), Thymeleaf marca la opción correspondiente |
+
+Las listas `tripulaciones` y `frutas` las prepara el controlador. Hay que **volver a añadirlas siempre que se
+devuelva el formulario**, también al volver con errores, porque el `Model` solo dura una petición:
+
+```java title="controllers/PirataController.java (extracto)"
+private void cargarOpciones(Model model) {
+    model.addAttribute("tripulaciones", tripulacionService.listarParaSelect());
+    model.addAttribute("frutas", frutaService.listarLibres());
+}
+```
+
+## 8.4. El servicio convierte identificadores en objetos
+
+```java title="services/PirataService.java"
+@Transactional
+public Pirata crear(PirataForm form) {
+    Tripulacion tripulacion = tripulacionRepo.findById(form.getTripulacionId())
+            .orElseThrow(() -> new RecursoNoEncontradoException(
+                    "No existe la tripulación " + form.getTripulacionId()));
+
+    FrutaDelDiablo fruta = null;
+    if (form.getFrutaId() != null) {
+        fruta = frutaRepo.findById(form.getFrutaId())
+                .orElseThrow(() -> new RecursoNoEncontradoException(
+                        "No existe la fruta " + form.getFrutaId()));
+    }
+
+    Pirata pirata = new Pirata();
+    pirata.setNombre(form.getNombre().trim());
+    pirata.setTripulacion(tripulacion);
+    pirata.setFruta(fruta);
+    pirata.setRecompensa(form.getRecompensa());
+    pirata.setDescripcion(form.getDescripcion());
+    return repo.save(pirata);
+}
+```
+
+```mermaid
+flowchart LR
+    F[PirataForm con tripulacionId y frutaId] --> S[PirataService.crear]
+    S -->|findById| T[Tripulacion]
+    S -->|findById| FR[FrutaDelDiablo]
+    S --> P[Pirata con objetos]
+    P -->|save| BD[(Base de datos)]
+```
+
+| Paso | Qué hace |
+|---|---|
+| Buscar la tripulación | `findById` devuelve la entidad completa; si el id no existe (formulario manipulado), `RecursoNoEncontradoException` y un 404 |
+| Buscar la fruta (si hay) | Igual: un identificador que no existe no llega a guardarse |
+| Crear el `Pirata` | Se copian los datos del formulario y se asignan **los objetos**, no los números |
+| `save` | Hibernate escribe `tripulacion_id` y `fruta_id` a partir de esos objetos |
+| `@Transactional` | Todo ocurre en una transacción: si algo falla, no se guarda nada |
+
+Es el servicio quien conoce las entidades. El controlador solo recibe y pasa un `PirataForm`.
+
+## 8.5. La regla del uno a uno: tres líneas de defensa
+
+Una fruta del diablo solo puede tener un dueño. La aplicación lo protege en **tres niveles**, de más amable a
+más estricto:
+
+| Nivel | Dónde | Qué hace |
+|---|---|---|
+| 1. La interfaz | `FrutaDelDiabloService.listarLibres()` en el desplegable | Solo ofrece las frutas sin dueño; el usuario ni ve las ocupadas |
+| 2. El servidor | `pirataService.frutaOcupada(...)` y `rejectValue` en el controlador | Si alguien envía el formulario con una fruta ocupada (ya sea manipulándolo o porque otra persona la eligió un segundo antes), muestra un error de campo |
+| 3. La base de datos | `@JoinColumn(name = "fruta_id", unique = true)` | La restricción `unique` es la última barrera: nunca habrá dos piratas con la misma fruta |
+
+La consulta de las frutas libres usa una subconsulta correlacionada:
+
+```java title="repositories/FrutaDelDiabloRepository.java"
+@Query("""
+        SELECT f FROM FrutaDelDiablo f
+        WHERE NOT EXISTS (SELECT p.id FROM Pirata p WHERE p.fruta = f)
+        ORDER BY f.nombre
+        """)
+List<FrutaDelDiablo> buscarLibres();
+```
+
+Se lee: «las frutas para las que **no existe** ningún pirata que las tenga».
+
+:::note
+Los dos primeros niveles no bastan
+Entre que se comprueba que la fruta está libre y se guarda el pirata pasa un instante, y otra petición puede
+colarse. Por eso existe el tercer nivel: la base de datos nunca permite el duplicado. En ese caso extremo
+la excepción llega como un error 500, un compromiso razonable para algo tan improbable.
+:::
+
+## 8.6. Entidad o DTO: cuándo usar cada uno
+
+| Situación | Recomendación | En la aplicación |
+|---|---|---|
+| Formularios con relaciones, campos extra o datos que no se pueden modificar | Una clase de formulario | `PirataForm` |
+| Listados y fichas de solo lectura | Un DTO de salida o una consulta con `join fetch` | `TripulacionResumen` (página 9), `buscarConDetalle` (página 6) |
+| Aplicación muy pequeña, sin relaciones | La entidad directamente es suficiente | — |
+| Cualquier salida en JSON | Un DTO, nunca la entidad | — |
+
+## 8.7. Errores habituales
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| El desplegable aparece vacío tras un error de validación | No se volvieron a añadir las listas al `Model` | Llamar a `cargarOpciones(model)` también en el camino de error |
+| `tripulacionId` llega siempre `null` | El `name` del `select` no coincide con el atributo del DTO | Usar `th:field="*{tripulacionId}"` |
+| La opción elegida no queda marcada al volver | Se escribió `name` a mano en lugar de `th:field` | Usar `th:field` |
+| `No existe la tripulación N` (404) al guardar | El identificador no existe: formulario manipulado | Es el comportamiento previsto |
+| `Unique index or primary key violation ... FRUTA_ID` | Dos piratas intentan quedarse la misma fruta | Es la tercera defensa; comprobar antes con `frutaOcupada` |
+| `LazyInitializationException` al construir el DTO a partir de una entidad | Se lee una relación `LAZY` sin que esté cargada | Cargarla con `join fetch` (`buscarConDetalle`) |
+| Se guarda un pirata con el nombre sin recortar (`" Brook "`) | No se aplicó `trim()` en el servicio | `form.getNombre().trim()` |
+
+## 8.8. Ejercicio guiado: editar un pirata
+
+La aplicación sabe crear piratas, pero no corregirlos. Vas a añadir la edición reutilizando el formulario.
+
+### Enunciado
+
+- `GET /piratas/{id}/editar` muestra el formulario **relleno** con los datos del pirata.
+- `POST /piratas/{id}/editar` valida y guarda los cambios. Debe permitir conservar el propio nombre, pero no
+  usar el de **otro** pirata, y permitir la fruta que el pirata ya tiene además de las libres.
+- Al terminar redirige a la ficha del pirata con el mensaje «Datos de (nombre) actualizados».
+- La ficha tiene un botón «Editar».
+
+### Resultado esperado
+
+Al editar a Zoro se ve su tripulación y los demás datos ya seleccionados. Si cambias su nombre por «Nami» aparece
+el error de nombre repetido. Si solo cambias la recompensa, se guarda y la ficha muestra el nuevo valor.
+
+### Paso 1. Comprobaciones que excluyen al propio pirata
+
+<details>
+<summary>Pista 1 · ¿Qué problema hay?</summary>
+
+Al editar, el pirata ya existe: `existsByNombreIgnoreCase("Zoro")` daría `true` por culpa de **él mismo**.
+Hay que comprobar si existe **otro** pirata con ese nombre.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Qué palabra clave sirve?</summary>
+
+En las consultas derivadas existe `Not` para negar una condición: `IdNot` significa «cuyo id no sea este».
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+boolean existsByNombreIgnoreCaseAnd____(String nombre, Long id);
+boolean existsByFrutaIdAnd____(Long frutaId, Long id);
+```
+
+</details>
+
+### Paso 2. Las frutas que se pueden elegir al editar
+
+<details>
+<summary>Pista 1 · ¿Qué frutas deben salir?</summary>
+
+Las libres **y** la que ya tiene este pirata. Dicho de otra forma: las frutas que **no** son de ningún
+**otro** pirata.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo lo escribo?</summary>
+
+Parte de `buscarLibres()` y añade a la subconsulta una condición que excluya al pirata que se edita, con un
+parámetro `:pirataId` (necesita `@Param`).
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+WHERE NOT EXISTS (SELECT p.id FROM Pirata p WHERE p.fruta = f AND p.id <> :______)
+```
+
+</details>
+
+### Paso 3. El servicio
+
+<details>
+<summary>Pista 1 · ¿Qué métodos hacen falta?</summary>
+
+Uno que **convierta** el pirata en un `PirataForm` para rellenar el formulario, dos comprobaciones de lectura
+y uno de escritura que **actualice**.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Hace falta `save` al actualizar?</summary>
+
+No. Dentro de una transacción, las entidades cargadas están gestionadas por Hibernate: si cambias sus
+atributos, se genera el `UPDATE` al terminar. Es la detección automática de cambios (la verás con más detalle en
+la página 13).
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+@Transactional
+public Pirata actualizar(Long id, PirataForm form) {
+    Pirata pirata = repo.findById(id).orElseThrow(() -> new RecursoNoEncontradoException("..."));
+    // buscar la tripulación y la fruta, como en crear(...)
+    pirata.setNombre(form.getNombre().trim());
+    // ... resto de atributos ...
+    return pirata;     // sin save
+}
+```
+
+</details>
+
+### Paso 4. El controlador
+
+<details>
+<summary>Pista 1 · ¿Qué rutas necesito?</summary>
+
+Dos: `@GetMapping("/{id}/editar")` y `@PostMapping("/{id}/editar")`. El `id` llega por `@PathVariable`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo reutilizo el formulario?</summary>
+
+La plantilla debe saber **a dónde se envía** y **qué título lleva**. Pasa esos dos datos como atributos del
+`Model` (`accion` y `titulo`) y haz que también los añada el alta.
+
+</details>
+
+<details>
+<summary>Pista 3 · Casi el código</summary>
+
+```java
+model.addAttribute("accion", "/piratas/" + id + "/______");
+model.addAttribute("titulo", "Editar pirata");
+```
+
+</details>
+
+### Paso 5. La plantilla del formulario
+
+<details>
+<summary>Pista 1 · ¿Qué debo hacer dinámico?</summary>
+
+El `th:action` del formulario y el texto del `h1`.
+
+</details>
+
+<details>
+<summary>Pista 2 · ¿Cómo evalúo una variable dentro de `@{...}`?</summary>
+
+Con una expresión anidada: `@{${accion}}`.
+
+</details>
+
+### Paso 6. El botón y el mensaje en la ficha
+
+<details>
+<summary>Pista 1 · ¿Qué se añade?</summary>
+
+En `piratas/detalle.html`: un enlace «Editar» con variable de ruta y el hueco para el mensaje *flash*, igual
+que en la lista.
+
+</details>
+
+### Solución final
+
+<details>
+<summary>Solución final</summary>
+
+```java title="repositories/PirataRepository.java (añadir)"
+boolean existsByNombreIgnoreCaseAndIdNot(String nombre, Long id);
+
+boolean existsByFrutaIdAndIdNot(Long frutaId, Long id);
+```
+
+```java title="repositories/FrutaDelDiabloRepository.java (añadir)"
+@Query("""
+        SELECT f FROM FrutaDelDiablo f
+        WHERE NOT EXISTS (SELECT p.id FROM Pirata p WHERE p.fruta = f AND p.id <> :pirataId)
+        ORDER BY f.nombre
+        """)
+List<FrutaDelDiablo> buscarDisponiblesPara(@Param("pirataId") Long pirataId);
+```
+
+```java title="services/FrutaDelDiabloService.java (añadir)"
+public List<FrutaDelDiablo> listarDisponiblesPara(Long pirataId) {
+    return repo.buscarDisponiblesPara(pirataId);
+}
+```
+
+```java title="services/PirataService.java (añadir)"
+// Convierte la entidad en el DTO para rellenar el formulario
+public PirataForm obtenerForm(Long id) {
+    Pirata pirata = obtener(id);      // con tripulación y fruta ya cargadas
+    PirataForm form = new PirataForm();
+    form.setNombre(pirata.getNombre());
+    form.setTripulacionId(pirata.getTripulacion().getId());
+    form.setFrutaId(pirata.getFruta() == null ? null : pirata.getFruta().getId());
+    form.setRecompensa(pirata.getRecompensa());
+    form.setDescripcion(pirata.getDescripcion());
+    return form;
+}
+
+public boolean existeOtroConNombre(String nombre, Long id) {
+    return repo.existsByNombreIgnoreCaseAndIdNot(nombre, id);
+}
+
+public boolean frutaOcupadaPorOtro(Long frutaId, Long id) {
+    return repo.existsByFrutaIdAndIdNot(frutaId, id);
+}
+
+@Transactional
+public Pirata actualizar(Long id, PirataForm form) {
+    Pirata pirata = repo.findById(id)
+            .orElseThrow(() -> new RecursoNoEncontradoException("No existe el pirata " + id));
+    Tripulacion tripulacion = tripulacionRepo.findById(form.getTripulacionId())
+            .orElseThrow(() -> new RecursoNoEncontradoException(
+                    "No existe la tripulación " + form.getTripulacionId()));
+    FrutaDelDiablo fruta = null;
+    if (form.getFrutaId() != null) {
+        fruta = frutaRepo.findById(form.getFrutaId())
+                .orElseThrow(() -> new RecursoNoEncontradoException(
+                        "No existe la fruta " + form.getFrutaId()));
+    }
+
+    pirata.setNombre(form.getNombre().trim());
+    pirata.setTripulacion(tripulacion);
+    pirata.setFruta(fruta);
+    pirata.setRecompensa(form.getRecompensa());
+    pirata.setDescripcion(form.getDescripcion());
+    return pirata;      // sin save: la detección automática de cambios genera el UPDATE
+}
+```
+
+```java title="controllers/PirataController.java"
+// El alta también envía la acción y el título
+private void cargarOpciones(Model model) {
+    model.addAttribute("tripulaciones", tripulacionService.listarParaSelect());
+    model.addAttribute("frutas", frutaService.listarLibres());
+    model.addAttribute("accion", "/piratas");
+    model.addAttribute("titulo", "Alistar un pirata");
+}
+
+private void cargarOpcionesEdicion(Model model, Long id) {
+    model.addAttribute("tripulaciones", tripulacionService.listarParaSelect());
+    model.addAttribute("frutas", frutaService.listarDisponiblesPara(id));
+    model.addAttribute("accion", "/piratas/" + id + "/editar");
+    model.addAttribute("titulo", "Editar pirata");
+}
+
+@GetMapping("/{id}/editar")
+public String editar(@PathVariable Long id, Model model) {
+    model.addAttribute("pirata", pirataService.obtenerForm(id));
+    cargarOpcionesEdicion(model, id);
+    return "piratas/formulario";
+}
+
+@PostMapping("/{id}/editar")
+public String actualizar(@PathVariable Long id,
+        @Valid @ModelAttribute("pirata") PirataForm form,
+        BindingResult result,
+        Model model,
+        RedirectAttributes flash) {
+
+    if (!result.hasFieldErrors("nombre") && pirataService.existeOtroConNombre(form.getNombre().trim(), id)) {
+        result.rejectValue("nombre", "duplicado", "Ya existe otro pirata con ese nombre");
+    }
+    if (form.getFrutaId() != null && pirataService.frutaOcupadaPorOtro(form.getFrutaId(), id)) {
+        result.rejectValue("frutaId", "ocupada", "Esa Fruta del Diablo ya tiene dueño");
+    }
+    if (result.hasErrors()) {
+        cargarOpcionesEdicion(model, id);
+        return "piratas/formulario";
+    }
+
+    Pirata actualizado = pirataService.actualizar(id, form);
+    flash.addFlashAttribute("mensaje", "Datos de " + actualizado.getNombre() + " actualizados");
+    return "redirect:/piratas/" + id;
+}
+```
+
+```html title="templates/piratas/formulario.html (dos cambios)"
+<h1 class="titulo" th:text="${titulo}">Alistar un pirata</h1>
+
+<form class="formulario" method="post" th:action="@{${accion}}" th:object="${pirata}" novalidate>
+```
+
+```html title="templates/piratas/detalle.html (añadir)"
+<!-- encima del article -->
+<p class="aviso" th:if="${mensaje}" th:text="${mensaje}"></p>
+
+<!-- junto al botón de volver -->
+<p class="centrado">
+    <a class="boton" th:href="@{/piratas/{id}/editar(id=${pirata.id})}">Editar</a>
+</p>
+```
+
+Import nuevo en `FrutaDelDiabloRepository`: `org.springframework.data.repository.query.Param`.
+
+Por qué funciona: `obtenerForm` convierte la entidad en el DTO, y el formulario se rellena porque `th:field`
+lee cada atributo. Al guardar, `actualizar` carga el pirata dentro de la transacción y cambia sus atributos sin
+llamar a `save`: al terminar el método, Hibernate detecta las diferencias y lanza el `UPDATE`. Las comprobaciones
+con `IdNot` evitan que el propio pirata cuente como duplicado.
+
+</details>
+
+## 8.9. Resumen
+
+| Concepto | Idea clave |
+|---|---|
+| DTO de formulario | Clase sin `id` con solo los campos que el formulario puede cambiar |
+| Identificadores en lugar de objetos | El formulario envía `tripulacionId`; el servicio lo convierte en una entidad con `findById` |
+| Desplegables | `th:value` es lo que se envía, `th:text` lo que se ve; hay que recargar las listas al volver con errores |
+| Defensa en tres niveles | Interfaz (solo frutas libres), servidor (`rejectValue`) y base de datos (`unique`) |
+| Identificadores que no existen | El servicio lanza `RecursoNoEncontradoException` (404) |
+| Detección de cambios | Al editar dentro de una transacción no hace falta `save` |
+| Reutilizar el formulario | La plantilla recibe del controlador la acción y el título |
